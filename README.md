@@ -8,11 +8,11 @@ A planning board for the PAYDAY 2 achievements you have not unlocked yet. Enter 
 
 The site opens on a start screen that asks for your Steam ID or your achievements file. Once a list is in, there are three views.
 
-The board opens with "Play this next": a plan for your next session, with the controls that steer it right above. Each run in the plan says why it was picked and comes with a short briefing: which difficulty covers every target in it, whether it is a stealth or loud run, which day of a multi-day heist, any time limits, and any loadout conditions. You can swap a target you do not feel like doing, mark a whole run complete, copy the plan as text, print it, or press **Show another option** to see the next-best session. Below the plan, the board shows how far along you are and where the remaining work is (achievements per heist).
+The board opens with "Play this next": a plan for your next session, quick time choices, and other contracts to compare. Each run says why it was picked and comes with a briefing: difficulty, approach, day, time limits, and loadout conditions. Keep a run while reshuffling, choose a compatible replacement, add achievements from the vault, mark runs complete, copy the plan, or print it. Start a session for a timer and a focused checklist. Below the plan, the board shows progress, recent sessions, and remaining work by heist.
 
 The vault lists every remaining achievement with its original Steam description. You can search, filter by heist, type, status, or difficulty, sort by rarity, and group by heist. Each achievement has a notes field, a "set aside for later" option, and links to the PAYDAY wiki and Steam guides.
 
-Preferences hold your name, Steam ID, Infamy rank, playstyle, comfortable difficulty, session length, batch size, DLC, and mods, plus the same planning controls as the board: strategy, stealth or loud, focus heist and skipped heists. Session length and batch size decide how much goes into a plan. Preferences also links to your Steam achievements page and to Overkill's FBI Files stats site (which has no direct links, so the button copies your Steam profile link for pasting into its Suspect Database).
+Preferences hold your name, Steam ID, Infamy rank, playstyle, comfortable and maximum difficulty, session length, batch size, DLC reminders, mods, and optional per-heist time estimates. The board also has built-in and custom presets, quick session lengths, run locks, and approach/focus/skip controls. Compact density and larger text are available in Preferences. Settings, custom tags, session history, and active sessions stay in this browser and in exported backups.
 
 **Sign out** in the top bar clears this browser and returns to the start screen, so another player can use the same device.
 
@@ -32,15 +32,15 @@ Every possible run is scored under the strategy you pick, and the best one leads
 - **Easy wins** leans hard on difficulty fit, short runs and commonly unlocked targets, and leaves the hard challenge out of the session.
 - **Biggest clusters** is the old behaviour: the most targets in one run wins, whatever the difficulty.
 
-**Show another option** cycles through the top few runs (the board says "option 2 of 4"), so pressing it a few times shows the strong candidates rather than working down to the weakest. The ranking is deterministic: the same list, progress and settings always give the same options.
+**Show another option** cycles through the top few plans (the board says which option is selected). The board also lists alternative contracts with their target counts, estimated time, approach, and reason for selection. Choosing one focuses the plan on that heist. The ranking is deterministic: the same list, progress and settings always give the same options.
 
-You can steer it. Focus heist pins a heist to the front regardless of score; **Show another option** then reshuffles only the rest. Skip a heist removes a heist from plans entirely until you take the chip off. Stealth only and Loud only drop the other kind from the plan (targets that say neither stay in); Prefer stealth and Prefer loud only tilt the ranking. The board tells you how many targets a skip or a stealth/loud setting is hiding.
+You can steer it. Focus heist pins an eligible heist to the front; **Show another option** then reshuffles only the rest. Skip a heist removes it from plans until you take the chip off. A maximum difficulty, stealth only, or loud only can exclude targets; Prefer stealth and Prefer loud only tilt the ranking. The board tells you how many targets your limits and skips hide. DLC names you list are matched against descriptions as reminders only, never automatic exclusions.
 
 ### Fitting the session
 
-Runs are added until your session length or batch size is used up (both are plain number fields in Preferences). With variety on, a session opens with a couple of quick objectives, puts the best-scoring heist run next, adds at most one hard challenge, then fills with other heists. Infamy breaks go at the end.
+Runs are added until your session length or batch size is used up. Quick lengths are available on the board; use Preferences for a custom length and optional full-run time estimates for individual heists. With variety on, a session opens with quick objectives, puts the best-scoring heist run next, adds at most one hard challenge, then fills with other heists. Locked runs remain when reshuffling; if those exceed your time, the board says so. Infamy breaks go at the end.
 
-What it cannot tell you: whether two targets on the same heist can be earned in the same run, whether a solo mod covers a crew achievement, or how long a run will take you. Treat the briefing as a checklist. The "How the planner works" button on the board says the same thing in the app.
+What it cannot tell you: whether two targets on the same heist can be earned in the same run, whether a solo mod covers a crew achievement, or how long a run will take you. Estimates are rough unless you set your own. Treat the briefing as a checklist. The "How the planner works" button on the board says the same thing in the app.
 
 ## Getting your achievements
 
@@ -85,9 +85,15 @@ Any JSON with an `achievements` array works. Each entry needs a name and a statu
 
 `counts` is optional. If present, the number of locked records in the file must match `counts.locked`, and `total` must equal `unlocked` plus `locked`. This catches partial exports: a saved copy of the Steam achievements web page only contains the rows that were on screen, and the importer rejects `.html` files for that reason.
 
+A complete, non-empty list with no locked achievements is accepted and shown as 100% complete.
+
 ## Your data
 
-Checkmarks, notes, plans, and preferences are written to browser storage every time they change. The sidebar shows when the last save happened.
+Checkmarks, notes, personal tags, presets, plans, session history, and preferences are written to browser storage every time they change. An active session survives a reload. The sidebar shows when the last save happened.
+
+### Playing and reviewing a session
+
+Choose **Start session** to open a focused checklist and timer. Checkmarks update your progress as usual. **Finish session** records the elapsed time, achievements checked off during the session, and their heists. The board summarizes recent sessions; history is local and is not used to automatically change estimates.
 
 ### Keeping up with Steam
 
@@ -136,9 +142,11 @@ To set it up once:
 
    The deploy prints an address like `https://completion-job-steam.<you>.workers.dev`.
 
-3. Put that address in `STEAM_PROXY_URL` at the top of `app.js` and push. The fetch and refresh buttons appear, and the start screen leads with the Steam ID instead of the file.
+3. Before deploying, change `namespace_id` in `worker/wrangler.toml` to a numeric ID not used by another Worker in your Cloudflare account. Put the deployed address in `STEAM_PROXY_URL` at the top of `app.js` and push. The fetch and refresh buttons appear, and the start screen leads with the Steam ID instead of the file.
 
 If you fork the project, add your own Pages address to `ALLOWED_ORIGINS` in `worker/wrangler.toml` before deploying; the worker refuses other origins. `localhost` and `127.0.0.1` on port 4173 are already listed for local previews. To test locally, `npx wrangler dev` runs the worker on port 8787; point `STEAM_PROXY_URL` at `http://127.0.0.1:8787/` while you do.
+
+The worker applies a best-effort limit of 30 requests per IP per minute through Cloudflare's Rate Limiting API. The limit is per Cloudflare location, so it is not a global quota; add a Cloudflare WAF rate-limiting rule if you need stronger protection. The origin allowlist controls browser CORS, not access by non-browser clients.
 
 What the proxy sees: the Steam ID and the usual request metadata. It stores nothing beyond the one-minute cache. Checkmarks, notes, plans, and preferences never leave the browser, with or without the proxy. Leave `STEAM_PROXY_URL` empty and the site is a pure static page again, with file import as the only way in.
 
@@ -168,9 +176,9 @@ The `CACHE` name in `sw.js` only matters for local previews; the workflow replac
 
 ## Limits
 
-- The planner only has the description text to go on. Whether two achievements on one heist can be earned together is still your call.
+- The planner only has the description text to go on. DLC reminders are substring matches and may miss a requirement or flag a coincidental mention. Whether two achievements on one heist can be earned together is still your call.
 - Crew wording is flagged so you can check it. The planner does not know whether a solo mod covers that achievement.
-- Time estimates are rough and the same for everyone.
+- Default time estimates are rough. Manual per-heist estimates can override them; session history does not train estimates automatically.
 - Sync is one way. The site reads from Steam; checking something off here never changes anything on Steam.
 - Fetching needs the profile's game details set to public. Private profiles can still use the file route with their own key.
 

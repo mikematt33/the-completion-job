@@ -5,6 +5,7 @@ export const DEFAULT_PREFS = {
   infamy: null,
   playstyle: 'solo',
   difficulty: 'OVERKILL',
+  maxDifficulty: 'any',
   minutes: 60,
   batchSize: 10,
   strategy: 'balanced',
@@ -13,6 +14,9 @@ export const DEFAULT_PREFS = {
   skipHeists: [],
   dlc: '',
   mods: '',
+  density: 'comfortable',
+  textScale: 'normal',
+  heistMinutes: {},
   variety: true,
   infamyBreaks: true,
 };
@@ -203,8 +207,9 @@ export function cleanPrefs(p = {}) {
     player: String(p.player ?? DEFAULT_PREFS.player).trim().slice(0, 60),
     steam: String(p.steam ?? '').trim().replace(/^https?:\/\/steamcommunity\.com\/(?:id|profiles)\//i, '').replace(/\/.*$/, '').replace(/[^\w.-]/g, '').slice(0, 64),
     infamy: p.infamy === null || p.infamy === '' || p.infamy === undefined ? null : boundedInt(p.infamy, 0, 500, null),
-    playstyle: p.playstyle === 'crew' ? 'crew' : 'solo',
+    playstyle: ['solo', 'solo-mod', 'duo', 'crew'].includes(p.playstyle) ? p.playstyle : 'solo',
     difficulty: DIFFICULTIES.includes(p.difficulty) ? p.difficulty : 'OVERKILL',
+    maxDifficulty: p.maxDifficulty === 'any' || DIFFICULTIES.includes(p.maxDifficulty) ? p.maxDifficulty : 'any',
     minutes: boundedInt(p.minutes, MINUTES_RANGE.min, MINUTES_RANGE.max, DEFAULT_PREFS.minutes),
     batchSize: boundedInt(p.batchSize, BATCH_RANGE.min, BATCH_RANGE.max, DEFAULT_PREFS.batchSize),
     strategy: Object.hasOwn(STRATEGIES, p.strategy) ? p.strategy : DEFAULT_PREFS.strategy,
@@ -213,6 +218,11 @@ export function cleanPrefs(p = {}) {
     skipHeists: [...new Set((Array.isArray(p.skipHeists) ? p.skipHeists : []).filter((h) => typeof h === 'string').map((h) => h.trim().slice(0, 80)).filter(Boolean))].slice(0, 60),
     dlc: String(p.dlc ?? DEFAULT_PREFS.dlc).slice(0, 300),
     mods: String(p.mods ?? DEFAULT_PREFS.mods).slice(0, 1500),
+    density: p.density === 'compact' ? 'compact' : 'comfortable',
+    textScale: p.textScale === 'large' ? 'large' : 'normal',
+    heistMinutes: Object.fromEntries(Object.entries(p.heistMinutes && typeof p.heistMinutes === 'object' ? p.heistMinutes : {})
+      .filter(([heist, minutes]) => typeof heist === 'string' && Number.isInteger(minutes) && minutes >= 5 && minutes <= 240)
+      .slice(0, 80)),
     variety: p.variety !== false,
     infamyBreaks: p.infamyBreaks !== false,
   };
@@ -242,7 +252,6 @@ export function normalizeDataset(input) {
   if (new Set(all.map((a) => a.name)).size !== all.length) throw Error('The imported list contains duplicate names.');
 
   const locked = all.filter((a) => a.status === 'locked');
-  if (!locked.length) throw Error('Every achievement in this list is already unlocked. There is nothing left to plan.');
   const reported = input.counts || input.snapshot_counts;
   if (reported?.locked !== undefined && Number(reported.locked) !== locked.length) {
     throw Error(`Incomplete list: the file reports ${reported.locked} locked achievements but contains ${locked.length}.`);
@@ -310,8 +319,11 @@ export function splitIntoRuns(targets) {
 }
 
 /** Minutes for a set of targets played together: the first pays full price, the rest ride along. */
-export function runMinutes(targets) {
+export function runMinutes(targets, prefs) {
   if (!targets.length) return 0;
+  const heist = targets[0].heist;
+  const override = prefs?.heistMinutes?.[heist];
+  if (Number.isInteger(override) && targets.every((a) => a.heist === heist)) return override;
   const sorted = [...targets].sort((a, b) => b.effort - a.effort);
   return sorted[0].effort + sorted.slice(1).reduce((n, a) => n + Math.min(a.effort, 10), 0);
 }
@@ -345,7 +357,15 @@ export function describeRun(targets, prefs) {
   if (restrictions.length === 1) lines.push(`Loadout: ${restrictions[0].r}.`);
   else if (restrictions.length > 1) lines.push(`Loadout conditions: ${restrictions.map((x) => `${x.r} (${x.name})`).join('; ')}. Check they can be combined.`);
   const crew = targets.filter((a) => a.crew);
-  if (crew.length && prefs.playstyle === 'solo') lines.push(`${crew.map((a) => a.name).join(' and ')} mention${crew.length === 1 ? 's' : ''} a crew; check your solo mod.`);
+  if (crew.length) {
+    const names = crew.map((a) => a.name).join(' and ');
+    if (prefs.playstyle === 'solo') lines.push(`${names} mention${crew.length === 1 ? 's' : ''} a crew; check your solo mod or find teammates.`);
+    else if (prefs.playstyle === 'solo-mod') lines.push(`${names} mention${crew.length === 1 ? 's' : ''} a crew; verify your solo mod supports them.`);
+    else if (prefs.playstyle === 'duo') lines.push(`${names} mention${crew.length === 1 ? 's' : ''} a crew; confirm two players can meet the condition.`);
+  }
+  const dlcTerms = String(prefs.dlc || '').split(',').map((term) => term.trim()).filter(Boolean);
+  const mentionedDlc = dlcTerms.filter((term) => targets.some((a) => a.description.toLowerCase().includes(term.toLowerCase())));
+  if (mentionedDlc.length) lines.push(`Check DLC availability: ${mentionedDlc.join(', ')}.`);
   return lines;
 }
 
@@ -353,7 +373,9 @@ export function describeRun(targets, prefs) {
 export function plannable(items, state, prefs) {
   const skipped = new Set(prefs.skipHeists || []);
   const excludedMode = prefs.modePref === 'stealth-only' ? 'loud' : prefs.modePref === 'loud-only' ? 'stealth' : null;
-  return items.filter((a) => isActive(state, a) && a.kind !== 'infamy' && !skipped.has(a.heist) && a.mode !== excludedMode);
+  const maxSkulls = !prefs.maxDifficulty || prefs.maxDifficulty === 'any' ? Infinity : SKULLS[prefs.maxDifficulty];
+  return items.filter((a) => isActive(state, a) && a.kind !== 'infamy' && !skipped.has(a.heist) && a.mode !== excludedMode
+    && (SKULLS[a.difficulty] === undefined || SKULLS[a.difficulty] <= maxSkulls));
 }
 
 const runMode = (group) => (group.some((a) => a.mode === 'stealth') ? 'stealth' : group.some((a) => a.mode === 'loud') ? 'loud' : 'any');
@@ -371,7 +393,7 @@ export function rankClusters(clusters, { prefs, remainingByHeist }) {
 
   const ranked = clusters.map(({ heist, group }) => {
     const n = group.length;
-    const perTarget = runMinutes(group) / n;
+    const perTarget = runMinutes(group, prefs) / n;
     const leftAfter = Math.max(0, (remainingByHeist.get(heist) ?? n) - n);
     const finish = 1 / (1 + leftAfter);
     const req = requiredDifficulty(group);
@@ -379,7 +401,7 @@ export function rankClusters(clusters, { prefs, remainingByHeist }) {
     const known = group.filter((a) => a.rarity !== null);
     const avgRarity = known.length ? known.reduce((s, a) => s + a.rarity, 0) / known.length : null;
     const common = avgRarity === null ? 0 : avgRarity / 10;
-    const crew = prefs.playstyle === 'solo' ? group.filter((a) => a.crew).length : 0;
+    const crew = ['solo', 'solo-mod'].includes(prefs.playstyle) ? group.filter((a) => a.crew).length : 0;
     const mode = runMode(group);
     const modeFit = !wanted || mode === 'any' ? 0 : mode === wanted ? 1 : -1;
 
@@ -406,21 +428,42 @@ export function rankClusters(clusters, { prefs, remainingByHeist }) {
 
 const sentence = (reasons) => (reasons.length ? `${reasons[0][0].toUpperCase()}${reasons[0].slice(1)}${reasons.length > 1 ? `; ${reasons.slice(1).join('; ')}` : ''}.` : '');
 
-export function buildPlan(items, state, prefs, rotation = 0) {
+export function buildPlan(items, state, prefs, rotation = 0, lockedRuns = []) {
   const strategy = STRATEGIES[prefs.strategy] || STRATEGIES.balanced;
   const active = items.filter((a) => isActive(state, a) && a.kind !== 'infamy');
   const remaining = plannable(items, state, prefs);
   const comfortable = SKULLS[prefs.difficulty];
-  const stretch = (a) => (SKULLS[a.difficulty] > comfortable ? 5 : 0) + (prefs.playstyle === 'solo' && a.crew ? 12 : 0);
-  // Loose objectives: comfortable ones first; "Easy wins" also puts short, commonly unlocked ones ahead.
-  const pool = [...remaining].sort((a, b) => stretch(a) - stretch(b)
-    || (prefs.strategy === 'easy' ? a.effort - b.effort || (b.rarity ?? 0) - (a.rarity ?? 0) : 0));
+  const stretch = (a) => (SKULLS[a.difficulty] > comfortable ? 5 : 0) + (['solo', 'solo-mod'].includes(prefs.playstyle) && a.crew ? 12 : 0);
   const spin = (list) => rotate(list, rotation);
 
   const picked = new Set();
   const runs = [];
   let count = prefs.batchSize;
   let minutes = prefs.minutes;
+  const byId = new Map(items.map((a) => [a.id, a]));
+  const eligible = new Set(remaining.map((a) => a.id));
+  for (const locked of lockedRuns) {
+    if (!locked?.locked || !Array.isArray(locked.achievementIds)) continue;
+    const targets = [...new Set(locked.achievementIds)]
+      .filter((id) => eligible.has(id) && !picked.has(id))
+      .map((id) => byId.get(id))
+      .filter(Boolean);
+    if (!targets.length) continue;
+    targets.forEach((a) => picked.add(a.id));
+    const run = {
+      ...locked,
+      achievementIds: targets.map((a) => a.id),
+      minutes: runMinutes(targets, prefs),
+      briefing: describeRun(targets, prefs),
+    };
+    runs.push(run);
+    count -= targets.length;
+    minutes -= run.minutes;
+  }
+
+  // Loose objectives: comfortable ones first; "Easy wins" also puts short, commonly unlocked ones ahead.
+  const pool = [...remaining].filter((a) => !picked.has(a.id)).sort((a, b) => stretch(a) - stretch(b)
+    || (prefs.strategy === 'easy' ? a.effort - b.effort || (b.rarity ?? 0) - (a.rarity ?? 0) : 0));
 
   // Takes as many of `choices` as fit the remaining time and count. The first run always gets at least one target;
   // later runs only open when most of their first target's time is still available.
@@ -429,7 +472,7 @@ export function buildPlan(items, state, prefs, rotation = 0) {
     const fresh = choices.filter((a) => !picked.has(a.id));
     if (!fresh.length || count <= 0) return null;
     if (runs.length && minutes < fresh[0].effort * 0.75) return null;
-    const cost = (list) => (shared ? runMinutes(list) : list.reduce((n, a) => n + a.effort, 0));
+    const cost = (list) => (shared ? runMinutes(list, prefs) : list.reduce((n, a) => n + a.effort, 0));
     const targets = [];
     for (const a of fresh) {
       if (targets.length >= cap || targets.length >= count) break;
@@ -472,7 +515,11 @@ export function buildPlan(items, state, prefs, rotation = 0) {
 
   if (focus) {
     const why = sentence(pinned.length ? ['your pinned heist', ...focus.reasons] : focus.reasons) || 'A remaining target on this heist.';
-    add(focus.heist, 'Heist focus', focus.group, why);
+    const run = add(focus.heist, 'Heist focus', focus.group, why);
+    if (run && run.achievementIds.length < focus.group.length) {
+      const reasons = focus.reasons.filter((reason) => !reason.startsWith('clears ') && !reason.startsWith('leaves only '));
+      run.why = `${pinned.length ? 'Your pinned heist: ' : ''}${run.achievementIds.length} of ${focus.group.length} compatible targets fit this session.${reasons.length ? ` ${sentence(reasons)}` : ''}`;
+    }
   }
 
   if (prefs.variety) {
@@ -500,7 +547,7 @@ export function buildPlan(items, state, prefs, rotation = 0) {
     add(pool[0].heist, 'Specialist job', [pool[0]], 'Only specialist challenges remain. Plan a focused attempt.', { cap: 1 });
   }
 
-  const order = ['Quick start', 'Heist focus', 'One challenge', 'Another job', 'Cleanup', 'Specialist job'];
+  const order = ['Heist focus', 'My pick', 'Quick start', 'One challenge', 'Another job', 'Cleanup', 'Specialist job'];
   runs.sort((a, b) => order.indexOf(a.category) - order.indexOf(b.category));
 
   const infamy = items.filter((a) => a.kind === 'infamy' && !state.completed[a.id]);
@@ -525,6 +572,14 @@ export function buildPlan(items, state, prefs, rotation = 0) {
     budget: prefs.minutes,
     pick,
     hidden: active.length - remaining.length,
+    alternatives: [...new Map(ranked.filter((candidate) => candidate.heist !== focus?.heist)
+      .map((candidate) => [candidate.heist, {
+        heist: candidate.heist,
+        mode: candidate.mode,
+        targets: candidate.group.length,
+        minutes: runMinutes(candidate.group, prefs),
+        why: sentence(candidate.reasons),
+      }])).values()].slice(0, 3),
   };
 }
 
@@ -533,19 +588,32 @@ export function buildPlan(items, state, prefs, rotation = 0) {
  * Keeps the same hardness, prefers the same heist and a compatible mode, then the same kind,
  * and avoids crew wording when it can. Skipped heists and ruled-out modes stay out. Removes the target when nothing fits.
  */
-export function swapTarget(plan, runIndex, id, items, state, prefs = DEFAULT_PREFS) {
+export function swapCandidates(plan, runIndex, id, items, state, prefs = DEFAULT_PREFS) {
+  const run = plan.runs[runIndex];
+  if (!run || !run.achievementIds.includes(id)) return [];
+  const current = items.find((a) => a.id === id);
+  if (!current) return [];
+  const planned = new Set(plan.runs.flatMap((r) => r.achievementIds));
+  const peers = run.achievementIds.filter((targetId) => targetId !== id).map((targetId) => items.find((a) => a.id === targetId)).filter(Boolean);
+  const looseRun = run.category === 'Quick start' || run.category === 'Cleanup' || run.category === 'My pick';
+  return plannable(items, state, prefs)
+    .filter((a) => !planned.has(a.id) && a.hard === current.hard)
+    .filter((a) => (looseRun || a.heist === current.heist)
+      && [current, ...peers].every((peer) => (a.mode === 'any' || peer.mode === 'any' || a.mode === peer.mode)
+        && (a.day === null || peer.day === null || a.day === peer.day)))
+    .sort((a, b) => Number(a.crew) - Number(b.crew)
+      || Number(b.heist === current.heist) - Number(a.heist === current.heist)
+      || Number(b.kind === current.kind) - Number(a.kind === current.kind)
+      || Math.abs(a.effort - current.effort) - Math.abs(b.effort - current.effort));
+}
+
+export function swapTarget(plan, runIndex, id, items, state, prefs = DEFAULT_PREFS, replacementId) {
   const run = plan.runs[runIndex];
   if (!run || !run.achievementIds.includes(id)) return { plan, replacement: null };
-  const current = items.find((a) => a.id === id);
-  const planned = new Set(plan.runs.flatMap((r) => r.achievementIds));
-  const fits = (a) => a.hard === Boolean(current?.hard);
-  const candidates = plannable(items, state, prefs)
-    .filter((a) => !planned.has(a.id) && fits(a))
-    .sort((a, b) => Number(a.crew) - Number(b.crew));
-  const compatible = (a) => current && (a.mode === 'any' || current.mode === 'any' || a.mode === current.mode) && (a.day === null || current.day === null || a.day === current.day);
-  const sameHeist = current && current.heist !== GENERAL ? candidates.filter((a) => a.heist === current.heist && compatible(a)) : [];
-  const sameKind = current ? candidates.filter((a) => a.kind === current.kind) : [];
-  const replacement = sameHeist[0] || sameKind[0] || candidates[0] || null;
+  const candidates = swapCandidates(plan, runIndex, id, items, state, prefs);
+  const replacement = replacementId === undefined
+    ? candidates[0] || null
+    : candidates.find((candidate) => candidate.id === replacementId) || null;
   const byId = new Map(items.map((a) => [a.id, a]));
   const runs = plan.runs.map((r, i) => {
     if (i !== runIndex) return r;
@@ -553,7 +621,14 @@ export function swapTarget(plan, runIndex, id, items, state, prefs = DEFAULT_PRE
       ? r.achievementIds.map((x) => (x === id ? replacement.id : x))
       : r.achievementIds.filter((x) => x !== id);
     const targets = achievementIds.map((x) => byId.get(x)).filter(Boolean);
-    return { ...r, achievementIds, minutes: runMinutes(targets), briefing: describeRun(targets, prefs) };
+    return {
+      ...r,
+      title: r.category === 'My pick' && targets.length === 1 ? targets[0].heist : r.title,
+      achievementIds,
+      minutes: runMinutes(targets, prefs),
+      briefing: describeRun(targets, prefs),
+      locked: true,
+    };
   }).filter((r) => r.achievementIds.length || r.category === 'The long game');
   return { plan: { ...plan, runs, minutes: runs.reduce((n, r) => n + r.minutes, 0) }, replacement };
 }

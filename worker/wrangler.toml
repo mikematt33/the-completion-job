@@ -8,5 +8,13 @@ preview_urls = false
 [vars]
 ALLOWED_ORIGINS = "https://mikematt33.github.io,http://127.0.0.1:4173,http://localhost:4173"
 
+# Best-effort per-IP limit; choose a namespace ID not used by another Worker in this account.
+[[ratelimits]]
+name = "STEAM_RATE_LIMITER"
+namespace_id = "21862001"
+  [ratelimits.simple]
+  limit = 30
+  period = 60
+
 # The Steam API key is a secret, never a var:
 #   npx wrangler secret put STEAM_API_KEY

@@ -114,3 +114,38 @@ test('the worker only answers allowed origins and returns JSON with CORS headers
     globalThis.fetch = realFetch;
   }
 });
+
+test('the per-IP rate limiter returns 429 before making Steam requests', async () => {
+  let rateLimitKey;
+  let steamRequests = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    steamRequests += 1;
+    return new Response('{}', { status: 200 });
+  };
+  try {
+    const response = await worker.fetch(
+      new Request(`https://proxy.example/?steamid=${ID}`, {
+        headers: { origin: 'https://example.github.io', 'cf-connecting-ip': '203.0.113.8' },
+      }),
+      {
+        ...env,
+        STEAM_RATE_LIMITER: {
+          limit: async ({ key }) => {
+            rateLimitKey = key;
+            return { success: false };
+          },
+        },
+      },
+      {},
+    );
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('retry-after'), '60');
+    assert.equal(response.headers.get('access-control-allow-origin'), 'https://example.github.io');
+    assert.match((await response.json()).error, /Too many lookups/);
+    assert.equal(rateLimitKey, '203.0.113.8');
+    assert.equal(steamRequests, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

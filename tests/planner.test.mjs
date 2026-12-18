@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
   normalizeDataset, buildPlan, DEFAULT_PREFS, classify, readConditions, splitIntoRuns, runMinutes,
-  requiredDifficulty, describeRun, swapTarget, heistBreakdown, planToText, cleanPrefs, steamProfileUrl, compareDatasets,
+  requiredDifficulty, describeRun, swapTarget, swapCandidates, heistBreakdown, planToText, cleanPrefs, steamProfileUrl, compareDatasets,
   rankClusters, plannable, describePick, STRATEGIES, MODE_PREFS,
 } from '../planner.js';
 
@@ -21,12 +21,15 @@ test('fixture reconciles with its reported totals and carries no identity', () =
   assert.ok(!/steamcommunity|mikematt/i.test(JSON.stringify(input)));
 });
 
-test('rejects partial, duplicate, statusless and fully-unlocked exports', () => {
+test('rejects partial, duplicate, statusless and unnamed exports; accepts fully-unlocked lists', () => {
   assert.throws(() => normalizeDataset({ ...input, achievements: input.achievements.slice(0, 5) }), /Incomplete list/);
   assert.throws(() => normalizeDataset({ achievements: [input.achievements[0], input.achievements[0]] }), /duplicate/);
   assert.throws(() => normalizeDataset({ achievements: [{ name: 'Missing', description: 'Some requirement' }] }), /status/);
   assert.throws(() => normalizeDataset({ achievements: [{ description: 'No name here', status: 'locked' }] }), /needs a name/);
-  assert.throws(() => normalizeDataset({ achievements: [{ name: 'Done', description: 'x', status: 'unlocked' }] }), /already unlocked/);
+  assert.throws(() => normalizeDataset({ achievements: [] }), /1–5,000/);
+  const completed = normalizeDataset({ achievements: [{ name: 'Done', description: 'x', status: 'unlocked' }] });
+  assert.equal(completed.achievements.length, 0);
+  assert.deepEqual(completed.counts, { total: 1, unlocked: 1, locked: 0 });
 });
 
 test('accepts a Steam Web API GetPlayerAchievements response', () => {
@@ -128,8 +131,47 @@ test('run briefings mention difficulty, mode, day, time limits, loadout and crew
   assert.match(timed, /12 min/);
   const crew = describeRun([byName('Crew Cut')], { ...DEFAULT_PREFS, playstyle: 'solo' }).join(' ');
   assert.match(crew, /solo mod/);
+  assert.match(describeRun([byName('Crew Cut')], { ...DEFAULT_PREFS, playstyle: 'solo-mod' }).join(' '), /solo mod supports/);
   const above = describeRun([byName('Last Man Standing')], { ...DEFAULT_PREFS, difficulty: 'Hard' }).join(' ');
   assert.match(above, /above your comfortable Hard/);
+});
+
+test('time overrides, difficulty caps, and truncated focus explanations remain honest', () => {
+  const bankTargets = items.filter((a) => a.heist === 'GO Bank' && a.kind !== 'infamy');
+  assert.equal(runMinutes(bankTargets, { ...DEFAULT_PREFS, heistMinutes: { 'GO Bank': 37 } }), 37);
+
+  const capped = buildPlan(items, state, { ...DEFAULT_PREFS, maxDifficulty: 'Hard', minutes: 480, batchSize: 30 });
+  const planned = capped.runs.flatMap((run) => run.achievementIds).map((id) => items.find((a) => a.id === id));
+  assert.ok(planned.every((a) => a.difficulty === 'No difficulty specified' || ['Normal', 'Hard'].includes(a.difficulty)));
+
+  const short = buildPlan(items, state, { ...DEFAULT_PREFS, minutes: 30 }, 0);
+  const focus = short.runs.find((run) => run.category === 'Heist focus');
+  assert.ok(focus);
+  if (focus.achievementIds.length < 3) {
+    assert.match(focus.why, new RegExp(`${focus.achievementIds.length} of 3 compatible targets`));
+    assert.doesNotMatch(focus.why, /clears GO Bank/);
+  }
+});
+
+test('locked runs survive regeneration without duplicating their targets', () => {
+  const prefs = { ...DEFAULT_PREFS, minutes: 90, batchSize: 10 };
+  const plan = buildPlan(items, state, prefs, 0);
+  const locked = { ...plan.runs.find((run) => run.achievementIds.length), locked: true };
+  const next = buildPlan(items, state, prefs, 2, [locked]);
+  const ids = next.runs.flatMap((run) => run.achievementIds);
+  assert.deepEqual(next.runs.find((run) => run.locked).achievementIds, locked.achievementIds);
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test('swap alternatives preserve heist, mode, and day compatibility', () => {
+  const current = { ...byName('Quiet Withdrawal'), id: 'current', heist: 'GO Bank', mode: 'stealth', day: 1, hard: false };
+  const valid = { ...current, id: 'valid', name: 'Valid replacement' };
+  const wrongMode = { ...current, id: 'wrong-mode', mode: 'loud' };
+  const wrongDay = { ...current, id: 'wrong-day', day: 2 };
+  const wrongHeist = { ...current, id: 'wrong-heist', heist: 'Big Bank' };
+  const plan = { runs: [{ category: 'Heist focus', achievementIds: ['current'] }] };
+  const options = swapCandidates(plan, 0, 'current', [current, valid, wrongMode, wrongDay, wrongHeist], { completed: {}, later: {} }, DEFAULT_PREFS);
+  assert.deepEqual(options.map((a) => a.id), ['valid']);
 });
 
 test('plans fit the session length, respect the batch cap, and never mix incompatible targets', () => {

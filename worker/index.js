@@ -13,6 +13,7 @@
 // Environment:
 //   STEAM_API_KEY    secret, from https://steamcommunity.com/dev/apikey
 //   ALLOWED_ORIGINS  comma-separated origins allowed to call this worker (set in wrangler.toml)
+//   STEAM_RATE_LIMITER Cloudflare per-IP rate limiter binding (set in wrangler.toml)
 
 const APP_ID = '218620';
 const CACHE_SECONDS = 60;
@@ -102,6 +103,17 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { status: cors ? 204 : 403, headers: cors || {} });
     if (!cors) return json({ error: 'This origin is not allowed.' }, 403, {});
     if (request.method !== 'GET') return json({ error: 'Use GET.' }, 405, cors);
+
+    if (env.STEAM_RATE_LIMITER) {
+      const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+      const { success } = await env.STEAM_RATE_LIMITER.limit({ key: ip });
+      if (!success) {
+        return json({ error: 'Too many lookups from this connection. Wait a minute and try again.' }, 429, {
+          ...cors,
+          'retry-after': '60',
+        });
+      }
+    }
 
     const steamid = new URL(request.url).searchParams.get('steamid');
     try {

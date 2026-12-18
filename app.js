@@ -1,13 +1,20 @@
 import {
   DEFAULT_PREFS, DIFFICULTIES, KIND_LABELS, GENERAL, SKULLS, NO_DIFFICULTY, MODE_LABELS, STRATEGIES, MODE_PREFS,
   cleanPrefs, normalizeDataset, compareDatasets, buildPlan, runMinutes, describeRun, describePick,
-  swapTarget, heistBreakdown, planToText, isActive, steamProfileUrl,
+  swapTarget, swapCandidates, heistBreakdown, planToText, isActive, plannable, steamProfileUrl,
 } from './planner.js';
 
 const STORAGE_KEY = 'the-completion-job.v1';
 const PAGE_SIZE = 30;
 // Address of the deployed Steam proxy (see worker/). Leave empty to offer file import only.
 const STEAM_PROXY_URL = 'https://completion-job-steam.mikematt33.workers.dev/';
+const BUILTIN_PRESETS = [
+  { id: 'balanced', name: 'Balanced · 1 hour', prefs: { minutes: 60, strategy: 'balanced', modePref: 'any' } },
+  { id: 'quick', name: 'Quick payday · 30 min', prefs: { minutes: 30, strategy: 'easy', modePref: 'any' } },
+  { id: 'stealth', name: 'Stealth night · 90 min', prefs: { minutes: 90, strategy: 'balanced', modePref: 'stealth' } },
+  { id: 'challenge', name: 'Challenge run · 2 hours', prefs: { minutes: 120, strategy: 'clusters', modePref: 'any', difficulty: 'Death Wish' } },
+];
+const PRESET_FIELDS = ['minutes', 'batchSize', 'strategy', 'modePref', 'focusHeist', 'skipHeists', 'difficulty', 'maxDifficulty', 'playstyle', 'variety', 'infamyBreaks'];
 const $ = (selector) => document.querySelector(selector);
 
 let dataset = null;
@@ -21,7 +28,12 @@ let toastAction = null;
 let installPrompt = null;
 let savedAt = null;
 let backedUpAt = null;
+let storageRevision = null;
+let storageConflict = false;
 let fetching = false;
+let saveFailed = false;
+let swapContext = null;
+let sessionTimer;
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
@@ -67,19 +79,43 @@ $('#toast-action').onclick = () => {
 
 function save() {
   try {
-    savedAt = new Date().toISOString();
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...state, dataset, savedAt, backedUpAt }));
+    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+    const storedRevision = typeof stored?.revision === 'string' ? stored.revision : null;
+    if (storageConflict || storedRevision !== storageRevision) {
+      storageConflict = true;
+      saveFailed = true;
+      renderSaveStatus();
+      notify('Another tab has newer progress. Reload before continuing, or export this tab first to keep its unsaved changes.', {
+        label: 'Reload',
+        onAction: () => location.reload(),
+      });
+      return false;
+    }
+    const timestamp = new Date().toISOString();
+    const revision = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...state, dataset, savedAt: timestamp, backedUpAt, revision }));
+    savedAt = timestamp;
+    storageRevision = revision;
+    storageConflict = false;
+    saveFailed = false;
     renderSaveStatus();
+    return true;
   } catch {
-    $('#save-status').textContent = 'Not saved: storage unavailable';
+    saveFailed = true;
+    renderSaveStatus();
     notify('Browser storage is unavailable or full. Export a backup to keep your progress.');
+    return false;
   }
 }
 
 function renderSaveStatus() {
   const el = $('#save-status');
   if (!el) return;
-  el.textContent = savedAt ? `Saved ${relativeTime(savedAt)}` : 'Saved on this device';
+  const light = $('.status-light');
+  if (light) light.classList.toggle('error', saveFailed || storageConflict);
+  el.textContent = storageConflict ? 'Newer progress in another tab'
+    : saveFailed ? 'Not saved: storage unavailable'
+      : savedAt ? `Saved ${relativeTime(savedAt)}` : 'Saved on this device';
   const note = $('#backup-note');
   if (note) {
     const days = backedUpAt ? Math.floor((Date.now() - Date.parse(backedUpAt)) / 86400000) : null;
@@ -88,6 +124,25 @@ function renderSaveStatus() {
       : 'No backup exported yet. Browser data can be lost when site data is cleared, so export one once you have progress worth keeping.';
   }
 }
+
+window.addEventListener('storage', (event) => {
+  if (event.key !== STORAGE_KEY) return;
+  let nextRevision = null;
+  try {
+    const incoming = JSON.parse(event.newValue || 'null');
+    nextRevision = typeof incoming?.revision === 'string' ? incoming.revision : null;
+  } catch {
+    nextRevision = null;
+  }
+  if (nextRevision === storageRevision) return;
+  storageConflict = true;
+  saveFailed = true;
+  renderSaveStatus();
+  notify('Another tab changed this progress. Reload before continuing, or export this tab first to keep its unsaved changes.', {
+    label: 'Reload',
+    onAction: () => location.reload(),
+  });
+});
 
 function cleanState(raw, ds) {
   const ids = new Set(ds.achievements.map((a) => a.id));
@@ -98,14 +153,42 @@ function cleanState(raw, ds) {
     .filter(([, v]) => v === true || (typeof v === 'string' && Number.isFinite(Date.parse(v))))
     .map(([id, v]) => [id, v]));
   const notes = Object.fromEntries(entries(raw?.notes).filter(([, v]) => typeof v === 'string').map(([id, v]) => [id, v.slice(0, 4000)]));
+  const tags = Object.fromEntries(entries(raw?.tags)
+    .map(([id, value]) => [id, [...new Set((Array.isArray(value) ? value : []).filter((tag) => typeof tag === 'string').map((tag) => tag.trim().slice(0, 24)).filter(Boolean))].slice(0, 8)])
+    .filter(([, value]) => value.length));
+  const history = (Array.isArray(raw?.history) ? raw.history : [])
+    .filter((entry) => entry && typeof entry.endedAt === 'string' && Number.isFinite(Date.parse(entry.endedAt)))
+    .slice(-50)
+    .map((entry) => ({
+      endedAt: entry.endedAt,
+      minutes: Number.isInteger(entry.minutes) ? Math.max(0, Math.min(1440, entry.minutes)) : 0,
+      completed: Number.isInteger(entry.completed) ? Math.max(0, entry.completed) : 0,
+      heists: [...new Set((Array.isArray(entry.heists) ? entry.heists : []).filter((heist) => typeof heist === 'string').map((heist) => heist.slice(0, 80)))].slice(0, 20),
+    }));
+  const customPresets = (Array.isArray(raw?.customPresets) ? raw.customPresets : [])
+    .filter((preset) => preset && typeof preset.id === 'string' && typeof preset.name === 'string'
+      && preset.prefs && typeof preset.prefs === 'object' && !Array.isArray(preset.prefs))
+    .slice(0, 20)
+    .map((preset) => ({
+      id: preset.id.slice(0, 40),
+      name: preset.name.trim().slice(0, 40) || 'My preset',
+      prefs: Object.fromEntries(PRESET_FIELDS.filter((key) => key in preset.prefs).map((key) => [key, preset.prefs[key]])),
+    }));
+  const activeSession = raw?.activeSession && typeof raw.activeSession.startedAt === 'string' && Number.isFinite(Date.parse(raw.activeSession.startedAt))
+    ? { startedAt: raw.activeSession.startedAt, initialCompleted: flags(raw.activeSession.initialCompleted) }
+    : null;
   return {
     completed,
     later: flags(raw?.later),
     notes,
+    tags,
     prefs: cleanPrefs({ ...DEFAULT_PREFS, ...raw?.prefs }),
     rotation: Number.isInteger(raw?.rotation) ? Math.max(0, raw.rotation) : 0,
     profile: cleanProfile(raw?.profile),
     plan: null,
+    history,
+    customPresets,
+    activeSession,
   };
 }
 
@@ -139,7 +222,8 @@ function restorePlan(rawPlan, catalogue = items, st = state, prefs = state?.pref
         why: String(r.why || '').slice(0, 3000),
         briefing: trimmed && targets.length ? describeRun(targets, prefs) : r.briefing.filter((l) => typeof l === 'string').map((l) => l.slice(0, 300)),
         achievementIds,
-        minutes: trimmed ? runMinutes(targets) : Number.isFinite(r.minutes) ? r.minutes : 0,
+        minutes: trimmed ? runMinutes(targets, prefs) : Number.isFinite(r.minutes) ? r.minutes : 0,
+        locked: Boolean(r.locked),
       };
     })
     .filter((r, i) => r.achievementIds.length || !rawPlan.runs[i].achievementIds.length);
@@ -155,6 +239,18 @@ function restorePlan(rawPlan, catalogue = items, st = state, prefs = state?.pref
     budget: Number.isFinite(rawPlan.budget) ? rawPlan.budget : prefs.minutes,
     pick,
     hidden: Number.isInteger(rawPlan.hidden) && rawPlan.hidden >= 0 ? rawPlan.hidden : 0,
+    alternatives: Array.isArray(rawPlan.alternatives)
+      ? rawPlan.alternatives
+        .filter((alternative) => alternative && typeof alternative.heist === 'string')
+        .slice(0, 3)
+        .map((alternative) => ({
+          heist: alternative.heist.slice(0, 80),
+          mode: ['stealth', 'loud', 'any'].includes(alternative.mode) ? alternative.mode : 'any',
+          targets: Number.isInteger(alternative.targets) ? Math.max(0, Math.min(5000, alternative.targets)) : 0,
+          minutes: Number.isInteger(alternative.minutes) ? Math.max(0, Math.min(480, alternative.minutes)) : 0,
+          why: typeof alternative.why === 'string' ? alternative.why.slice(0, 300) : '',
+        }))
+      : null,
   };
 }
 
@@ -190,6 +286,11 @@ function setView(next, filters) {
 
 const RISK_CLASS = (difficulty) => `risk-${SKULLS[difficulty] ?? 0}`;
 
+function mentionedDlc(a) {
+  const terms = String(state.prefs.dlc || '').split(',').map((term) => term.trim()).filter(Boolean);
+  return terms.filter((term) => a.description.toLowerCase().includes(term.toLowerCase()));
+}
+
 function skulls(difficulty, { label = true } = {}) {
   const count = SKULLS[difficulty];
   if (count === undefined) return '';
@@ -207,6 +308,8 @@ function tags(a) {
   if (a.hard) list.push('<span class="tag danger">Hard challenge</span>');
   if (a.crew) list.push('<span class="tag warn">Crew wording</span>');
   if (state.later[a.id]) list.push('<span class="tag later">Set aside</span>');
+  for (const tag of state.tags?.[a.id] || []) list.push(`<span class="tag personal-tag">${esc(tag)}</span>`);
+  if (mentionedDlc(a).length) list.push('<span class="tag warn">Check DLC</span>');
   return `<span class="row-tags">${list.join('')}</span>`;
 }
 
@@ -234,7 +337,13 @@ function renderHero() {
   const unlocked = steamUnlocked + checked;
   const percent = total ? (100 * unlocked) / total : 100;
   const locked = items.length - checked;
+  const complete = dataset.counts.locked === 0;
 
+  $('#board-title').textContent = complete ? '100% complete' : 'Your next payday';
+  $('#board-description').textContent = complete
+    ? 'Every achievement in this imported list is unlocked.'
+    : 'A clear route through the achievements you have left.';
+  $('#session-heading').textContent = complete ? 'Job complete' : 'Play this next';
   $('#progress-percent').innerHTML = `${percent.toFixed(1)}<span>%</span>`;
   $('#loot-unlocked').style.width = `${total ? (100 * steamUnlocked) / total : 0}%`;
   $('#loot-checked').style.width = `${total ? (100 * checked) / total : 0}%`;
@@ -292,22 +401,51 @@ function renderBreakdown() {
       </span>
       <span class="breakdown-count">${r.remaining ? `${r.remaining} left` : 'Cleared'}<small>of ${r.total}</small></span>
     </button>`).join('')
-    : '<div class="empty-state"><strong>Every heist is cleared.</strong>Import your next list to keep going.</div>';
+    : dataset.counts.locked === 0
+      ? '<div class="empty-state"><strong>Every heist is cleared.</strong>You are done with this list.</div>'
+      : '<div class="empty-state"><strong>Every heist is cleared.</strong>Import your next list to keep going.</div>';
 }
 
 function renderPlan() {
   if (!state.plan) state.plan = buildPlan(items, state, state.prefs, state.rotation);
+  if (!Array.isArray(state.plan.alternatives)) {
+    state.plan.alternatives = buildPlan(items, state, state.prefs, state.rotation, state.plan.runs.filter((run) => run.locked)).alternatives;
+  }
   renderPlannerControls();
   const byId = new Map(items.map((a) => [a.id, a]));
   const { runs, minutes, budget, hidden = 0 } = state.plan;
   const targetCount = runs.reduce((n, r) => n + r.achievementIds.length, 0);
   const doneCount = runs.reduce((n, r) => n + r.achievementIds.filter((id) => state.completed[id]).length, 0);
-  const fit = minutes > budget * 1.25 ? ', more than one sitting' : '';
-  $('#plan-source').textContent = describePick(state.plan, state.prefs);
+  $('#plan-source').textContent = dataset.counts.locked === 0
+    ? 'Your imported list has no remaining locked achievements.'
+    : describePick(state.plan, state.prefs);
   $('#session-size').textContent = targetCount
-    ? `${plural(targetCount, 'target')}, about ${minutes} min planned for a ${budget}-minute session${fit}${doneCount ? `, ${doneCount} done` : ''}${hidden ? ` · ${plural(hidden, 'target')} hidden by your skips or stealth/loud setting` : ''}`
+    ? `${plural(targetCount, 'target')}, about ${minutes} min planned for a ${budget}-minute session${doneCount ? `, ${doneCount} done` : ''}${hidden ? ` · ${plural(hidden, 'target')} hidden by your limits or skips` : ''}`
+    : '';
+  $('#over-budget-note').hidden = minutes <= budget;
+  $('#over-budget-note').textContent = minutes > budget
+    ? `This plan uses ${minutes} minutes, ${minutes - budget} over the session length. Unlock a run or choose more time.`
     : '';
   $('#copy-plan').disabled = $('#print-plan').disabled = !targetCount;
+  $('#start-session').disabled = !targetCount;
+  $('#start-session').textContent = state.activeSession ? 'Resume session' : 'Start session';
+  $('#quick-minutes').value = state.prefs.minutes;
+  for (const button of document.querySelectorAll('.quick-length')) button.setAttribute('aria-pressed', String(Number(button.dataset.minutes) === state.prefs.minutes));
+
+  const seenHeists = new Set([state.prefs.focusHeist]);
+  const alternatives = (state.plan.alternatives || []).filter((alternative) => {
+    if (seenHeists.has(alternative.heist)) return false;
+    seenHeists.add(alternative.heist);
+    return true;
+  });
+  $('#contract-options').innerHTML = alternatives.length ? `
+    <h3>Other contracts</h3>
+    <div class="contract-option-list">${alternatives.map((alternative) => `
+      <button class="contract-option" type="button" data-choose-heist="${esc(alternative.heist)}">
+        <span class="contract-option-main"><strong>${esc(alternative.heist)}</strong><small>${plural(alternative.targets, 'target')} · about ${alternative.minutes} min${alternative.mode !== 'any' ? ` · ${MODE_LABELS[alternative.mode]}` : ''}</small></span>
+        <span class="contract-option-why">${esc(alternative.why || 'A good fit for your remaining list.')}</span>
+        <span class="contract-option-action">Choose</span>
+      </button>`).join('')}</div>` : '';
 
   $('#session-grid').innerHTML = runs.length ? runs.map((run, i) => {
     const targets = run.achievementIds.map((id) => byId.get(id)).filter(Boolean);
@@ -315,7 +453,7 @@ function renderPlan() {
     // Contract-card style: show the run's highest stated risk as skulls.
     const peak = targets.map((a) => a.difficulty).filter((d) => SKULLS[d] !== undefined).sort((a, b) => SKULLS[b] - SKULLS[a])[0];
     const briefing = (run.briefing || []).filter(Boolean);
-    return `<article class="job-card ${allDone ? 'done' : ''} ${run.category === 'Heist focus' ? 'focus' : ''}">
+    return `<article class="job-card ${allDone ? 'done' : ''} ${run.category === 'Heist focus' ? 'focus' : ''} ${run.locked ? 'locked' : ''}">
       <div class="job-top">
         <div class="job-kicker"><span>Run ${i + 1} · ${esc(run.category)}</span>${peak ? skulls(peak, { label: false }) : ''}</div>
         <h3>${esc(run.title)}</h3>
@@ -331,10 +469,15 @@ function renderPlan() {
         </div>`).join('')}</div>` : ''}
       ${briefing.length ? `<ul class="job-briefing">${briefing.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
       <p class="job-note">${esc(run.why)}</p>
-      ${targets.length ? `<div class="job-actions"><button class="text-button" data-run-done="${i}">${allDone ? 'Reopen this run' : 'Mark run complete'}</button></div>` : ''}
+      ${targets.length ? `<div class="job-actions">
+        <button class="text-button" data-run-lock="${i}" aria-pressed="${Boolean(run.locked)}">${run.locked ? 'Unlock run' : 'Keep this run'}</button>
+        <button class="text-button" data-run-done="${i}">${allDone ? 'Reopen this run' : 'Mark run complete'}</button>
+      </div>` : ''}
     </article>`;
   }).join('')
-    : `<div class="empty-state"><strong>No targets in this queue.</strong>${hidden ? `${plural(hidden, 'target')} ${hidden === 1 ? 'is' : 'are'} out of the plan because of skipped heists or your stealth/loud setting. Remove a skip or widen that setting to see more.` : 'All imported achievements are checked off or set aside. Review the vault or import your next list.'}</div>`;
+    : dataset.counts.locked === 0
+      ? '<div class="empty-state"><strong>Every achievement is unlocked.</strong>You completed this list. Refresh from Steam or import a new list later to check for new achievements.</div>'
+      : `<div class="empty-state"><strong>No targets in this queue.</strong>${hidden ? `${plural(hidden, 'target')} ${hidden === 1 ? 'is' : 'are'} out of the plan because of skipped heists or your stealth/loud setting. Remove a skip or widen that setting to see more.` : 'All imported achievements are checked off or set aside. Review the vault or import your next list.'}</div>`;
 }
 
 /** Fills the heist pickers, strategy help and skip chips on both the board and the Preferences page from the current prefs. */
@@ -349,24 +492,29 @@ function renderPlannerControls() {
 
   const strategyOptions = Object.entries(STRATEGIES).map(([k, s]) => option(k, s.label, k === prefs.strategy)).join('');
   const modeOptions = Object.entries(MODE_PREFS).map(([k, label]) => option(k, label, k === prefs.modePref)).join('');
+  const difficultyOptions = option('any', 'Any difficulty', prefs.maxDifficulty === 'any')
+    + DIFFICULTIES.map((difficulty) => option(difficulty, `Up to ${difficulty}`, difficulty === prefs.maxDifficulty)).join('');
   // A pinned heist that has since been cleared or skipped still shows so the setting can be seen and undone.
-  const focusable = open.filter((r) => r.heist !== GENERAL && !skipped.has(r.heist));
+  const allowedHeists = new Set(plannable(items, state, prefs).map((a) => a.heist));
+  const focusable = open.filter((r) => r.heist !== GENERAL && r.heist !== 'Infamy' && allowedHeists.has(r.heist) && !skipped.has(r.heist));
   const stale = prefs.focusHeist && !focusable.some((r) => r.heist === prefs.focusHeist);
   const focusOptions = option('', 'Let the planner choose', !prefs.focusHeist)
     + (stale ? option(prefs.focusHeist, `${prefs.focusHeist} (nothing left to plan)`, true) : '')
     + focusable.map((r) => option(r.heist, `${r.heist} (${r.remaining})`, r.heist === prefs.focusHeist)).join('');
-  const skipOptions = option('', 'Skip a heist…', true) + open.filter((r) => !skipped.has(r.heist)).map((r) => option(r.heist, `${r.heist} (${r.remaining})`, false)).join('');
+  const skipOptions = option('', 'Skip a heist…', true) + open.filter((r) => allowedHeists.has(r.heist) && !skipped.has(r.heist)).map((r) => option(r.heist, `${r.heist} (${r.remaining})`, false)).join('');
   const chips = prefs.skipHeists.length
     ? `<span>Skipping:</span>${prefs.skipHeists.map((h) => `<button type="button" class="chip" data-unskip="${esc(h)}" title="Stop skipping ${esc(h)}">${esc(h)}<span aria-hidden="true">×</span><span class="sr-only">, stop skipping</span></button>`).join('')}`
     : '';
 
   $('#plan-strategy').innerHTML = strategyOptions;
   $('#plan-mode').innerHTML = modeOptions;
+  $('#plan-max-difficulty').innerHTML = difficultyOptions;
   $('#plan-focus').innerHTML = focusOptions;
   $('#plan-skip-add').innerHTML = skipOptions;
   $('#plan-strategy-help').textContent = (STRATEGIES[prefs.strategy] || STRATEGIES.balanced).summary;
   $('#plan-skips').innerHTML = chips;
   $('#plan-skips').hidden = !chips;
+  renderPresets();
 
   // The Preferences form applies on save, so while that page is open an unsaved choice survives a re-render when it is still offered.
   const keep = view === 'preferences';
@@ -382,6 +530,31 @@ function renderPlannerControls() {
   $('#strategy-help').textContent = (STRATEGIES[form.elements.strategy.value] || STRATEGIES.balanced).summary;
   $('#pref-skips').innerHTML = chips;
   $('#pref-skips').hidden = !chips;
+  renderHeistEstimates();
+}
+
+function renderHeistEstimates() {
+  const container = $('#heist-estimates');
+  const previous = view === 'preferences'
+    ? new Map([...container.querySelectorAll('[data-heist-estimate]')].map((input) => [input.dataset.heistEstimate, input.value]))
+    : new Map();
+  const heists = [...new Set(items.map((a) => a.heist).filter((heist) => heist !== GENERAL && heist !== 'Infamy'))].sort();
+  container.innerHTML = heists.map((heist) => {
+    const value = previous.get(heist) ?? state.prefs.heistMinutes[heist] ?? '';
+    return `<label>${esc(heist)}<input type="number" min="5" max="240" step="5" inputmode="numeric" data-heist-estimate="${esc(heist)}" value="${esc(value)}" placeholder="Use rough estimate" aria-label="Estimated full-run minutes for ${esc(heist)}"></label>`;
+  }).join('') || '<p class="form-help wide">Import a list to set estimates for its heists.</p>';
+}
+
+function renderPresets() {
+  const select = $('#plan-preset');
+  const all = [...BUILTIN_PRESETS, ...(state.customPresets || [])];
+  const matches = (preset) => PRESET_FIELDS.filter((key) => key in preset.prefs)
+    .every((key) => JSON.stringify(state.prefs[key]) === JSON.stringify(preset.prefs[key]));
+  const active = all.find(matches);
+  select.innerHTML = `<option value="">Custom settings</option>${all.map((preset) => `<option value="${esc(preset.id)}">${esc(preset.name)}</option>`).join('')}`;
+  select.value = active?.id || '';
+  const isCustom = Boolean(active && state.customPresets.some((preset) => preset.id === active.id));
+  $('#delete-preset').hidden = !isCustom;
 }
 
 function renderActivity() {
@@ -399,6 +572,25 @@ function renderActivity() {
 function renderRadar() {
   const next = items.filter((a) => isActive(state, a)).slice(0, 3);
   $('#radar').innerHTML = next.map(row).join('') || '<div class="empty-state"><strong>Your active list is clear.</strong>Nice work.</div>';
+}
+
+function renderSessionHistory() {
+  const history = state.history || [];
+  const totalMinutes = history.reduce((sum, session) => sum + session.minutes, 0);
+  const totalCompleted = history.reduce((sum, session) => sum + session.completed, 0);
+  $('#session-history').innerHTML = history.length ? `
+    <div class="history-summary">
+      <span><strong>${history.length}</strong> sessions</span>
+      <span><strong>${totalMinutes.toLocaleString()}</strong> minutes played</span>
+      <span><strong>${totalCompleted.toLocaleString()}</strong> achievements checked off</span>
+    </div>
+    <ol class="history-list">${history.slice(0, 8).map((session) => `
+      <li><time datetime="${esc(session.endedAt)}">${esc(new Date(session.endedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }))}</time>
+        <strong>${plural(session.completed, 'achievement')}</strong>
+        <span>${session.minutes} min</span>
+        <small>${esc(session.heists.join(', ') || 'No heists recorded')}</small>
+      </li>`).join('')}</ol>`
+    : '<div class="empty-state"><strong>No sessions yet.</strong>Start a session when you are ready to play; your history stays on this device.</div>';
 }
 
 // ---------- rendering: vault ----------
@@ -483,11 +675,15 @@ function populateHeists() {
 
 function render() {
   if (!dataset) { setView('landing'); return; }
+  document.body.dataset.density = state.prefs.density;
+  document.body.dataset.textScale = state.prefs.textScale;
   renderHero();
   renderBreakdown();
   renderPlan();
   renderActivity();
   renderRadar();
+  renderSessionHistory();
+  if (state.activeSession && $('#session-dialog').open) renderActiveSession();
   populateHeists();
   if (view === 'vault') renderVault();
 }
@@ -512,6 +708,7 @@ function detail(id) {
       ${a.timeLimit !== null ? `<span class="tag">${a.timeLimit} min limit</span>` : ''}
       ${a.hard ? '<span class="tag danger">Hard challenge</span>' : ''}
       <span class="tag ${done ? 'success' : ''}">${done ? (typeof done === 'string' ? `Checked off ${esc(relativeTime(done))}` : 'Checked off here') : 'Imported as locked'}</span>
+      ${mentionedDlc(a).map((term) => `<span class="tag warn">Check DLC: ${esc(term)}</span>`).join('')}
       ${a.global_unlock_percentage ? `<span class="tag">${esc(a.global_unlock_percentage)} of players have it</span>` : ''}
     </div>
     ${a.crew ? '<div class="info-box">This description mentions a crew condition. Check whether your solo mod supports this exact achievement before attempting it.</div>' : ''}
@@ -523,10 +720,13 @@ function detail(id) {
     </div>
     <label class="detail-note-label" for="achievement-note">Your field notes</label>
     <textarea id="achievement-note" maxlength="4000" rows="4" placeholder="Loadout, route, or something to remember">${esc(state.notes[id] || '')}</textarea>
+    <label class="detail-note-label" for="achievement-tags">Your tags <small>comma-separated</small></label>
+    <input id="achievement-tags" maxlength="180" placeholder="e.g. tricky, need a crew" value="${esc((state.tags?.[id] || []).join(', '))}">
     <div class="detail-actions">
       <button id="detail-toggle" class="button primary">${done ? 'Mark unfinished' : 'Check off achievement'}</button>
       <button id="save-note" class="button secondary">Save note</button>
       <button id="later-toggle" class="text-button">${state.later[id] ? 'Return to active list' : 'Set aside for later'}</button>
+      <button id="add-to-session" class="text-button">Add to session</button>
     </div>
     <p class="fine-print">${STEAM_PROXY_URL ? 'Checking this off updates your checklist here; Steam catches up when the list is next refreshed.' : 'Checking this off updates your website checklist. Steam status is not automatically refreshed.'}</p>`;
 
@@ -534,16 +734,33 @@ function detail(id) {
     const text = $('#achievement-note').value;
     if (text.trim()) state.notes[id] = text; else delete state.notes[id];
   };
-  $('#save-note').onclick = () => { stashNote(); save(); notify('Note saved.'); };
-  $('#detail-toggle').onclick = () => { stashNote(); toggle(id, !state.completed[id]); $('#achievement-dialog').close(); };
+  const stashTags = () => {
+    const tags = [...new Set($('#achievement-tags').value.split(',').map((tag) => tag.trim().slice(0, 24)).filter(Boolean))].slice(0, 8);
+    if (tags.length) state.tags[id] = tags; else delete state.tags[id];
+  };
+  $('#save-note').onclick = () => {
+    stashNote();
+    stashTags();
+    const saved = save();
+    render();
+    if (saved) notify('Notes and tags saved.');
+  };
+  $('#detail-toggle').onclick = () => { stashNote(); stashTags(); toggle(id, !state.completed[id]); $('#achievement-dialog').close(); };
   $('#later-toggle').onclick = () => {
     stashNote();
+    stashTags();
     if (state.later[id]) delete state.later[id]; else { state.later[id] = true; delete state.completed[id]; }
     state.plan = null;
-    save();
+    const saved = save();
     render();
     $('#achievement-dialog').close();
-    notify(state.later[id] ? 'Set aside. It is out of your queue until you bring it back.' : 'Back on your active list.');
+    if (saved) notify(state.later[id] ? 'Set aside. It is out of your queue until you bring it back.' : 'Back on your active list.');
+  };
+  $('#add-to-session').onclick = () => {
+    stashNote();
+    stashTags();
+    addToSession(id);
+    $('#achievement-dialog').close();
   };
   $('#achievement-dialog').showModal();
 }
@@ -559,9 +776,9 @@ function toggle(id, value, { silent = false } = {}) {
   } else {
     delete state.completed[id];
   }
-  save();
+  const saved = save();
   render();
-  if (silent) return;
+  if (silent || !saved) return;
   if (value) {
     notify('Checked off. Your checklist is saved.', { label: 'Undo', onAction: () => toggle(id, false, { silent: true }) });
   } else {
@@ -579,8 +796,9 @@ function toggleRun(index) {
     if (allDone) delete state.completed[id];
     else if (!state.completed[id]) { state.completed[id] = stamp; delete state.later[id]; }
   }
-  save();
+  const saved = save();
   render();
+  if (!saved) return;
   notify(allDone ? 'Run reopened.' : `Heist successful. ${plural(run.achievementIds.length, 'achievement')} checked off.`, {
     label: 'Undo',
     onAction: () => {
@@ -593,35 +811,186 @@ function toggleRun(index) {
   });
 }
 
-function swap(runIndex, id) {
-  const { plan, replacement } = swapTarget(state.plan, runIndex, id, items, state, state.prefs);
+function openSwap(runIndex, id) {
+  const run = state.plan?.runs[runIndex];
+  if (!run) return;
+  const options = swapCandidates(state.plan, runIndex, id, items, state, state.prefs);
+  swapContext = { runIndex, id };
+  $('#swap-options').innerHTML = options.length ? options.map((a) => `
+    <button class="swap-option" type="button" data-replacement="${esc(a.id)}">
+      <strong>${esc(a.name)}</strong><small>${esc(a.heist)} · ${a.mode === 'any' ? 'Any approach' : MODE_LABELS[a.mode]}${a.day !== null ? ` · Day ${a.day}` : ''}${a.effort ? ` · ~${a.effort} min` : ''}</small>
+      <span>${esc(a.description)}</span>
+    </button>`).join('') : '<p class="empty-state">No compatible targets are available. You can remove this target instead.</p>';
+  $('#swap-remove').textContent = options.length ? 'Remove this target' : 'Remove target';
+  $('#swap-dialog').showModal();
+}
+
+function commitSwap(replacementId) {
+  if (!swapContext) return;
+  const { runIndex, id } = swapContext;
+  const { plan, replacement } = swapTarget(state.plan, runIndex, id, items, state, state.prefs, replacementId);
   state.plan = plan;
-  save();
-  renderPlan();
-  notify(replacement ? `Swapped in ${replacement.name}.` : 'Removed from this session. Nothing else fits that slot right now.');
+  swapContext = null;
+  const saved = save();
+  render();
+  $('#swap-dialog').close();
+  if (saved) notify(replacement ? `Swapped in ${replacement.name}. This run is now kept.` : 'Target removed from this session.');
 }
 
 function regenerate() {
+  const previous = state.plan;
+  const previousRotation = state.rotation;
   state.rotation += 1;
-  state.plan = buildPlan(items, state, state.prefs, state.rotation);
-  save();
-  renderPlan();
+  state.plan = buildPlan(items, state, state.prefs, state.rotation, previous?.runs.filter((run) => run.locked) || []);
+  const saved = save();
+  render();
+  if (!saved) return;
   const { pick } = state.plan;
   notify(pick?.pinned
     ? `${state.prefs.focusHeist} stays pinned; the rest of the session was reshuffled.`
-    : pick?.of > 1 ? `Option ${pick.index} of ${pick.of} is on the board.` : 'A fresh batch is on the board.');
+    : pick?.of > 1 ? `Option ${pick.index} of ${pick.of} is on the board.`
+      : 'A fresh batch is on the board.', {
+    label: 'Undo',
+    onAction: () => { state.plan = previous; state.rotation = previousRotation; save(); render(); },
+  });
 }
 
 /** Applies a planner setting from the board or a skip chip: rebuilds the plan from the top option and keeps both control surfaces in step. */
 function updatePlanPrefs(patch, message) {
   const prefs = cleanPrefs({ ...state.prefs, ...patch });
-  if (prefs.skipHeists.includes(prefs.focusHeist)) prefs.focusHeist = '';
+  if (!plannable(items, state, prefs).some((a) => a.heist === prefs.focusHeist)) prefs.focusHeist = '';
   state.prefs = prefs;
   state.rotation = 0;
-  state.plan = buildPlan(items, state, state.prefs, state.rotation);
-  save();
+  state.plan = buildPlan(items, state, state.prefs, state.rotation, state.plan?.runs.filter((run) => run.locked) || []);
+  const saved = save();
   render();
-  if (message) notify(message);
+  if (message && saved) notify(message);
+}
+
+function applyPreset(preset) {
+  if (!preset) return;
+  updatePlanPrefs(preset.prefs, `${preset.name} settings applied.`);
+}
+
+function savePreset() {
+  if (state.customPresets.length >= 20) {
+    notify('You can save up to 20 custom presets.');
+    return;
+  }
+  const name = window.prompt('Name this preset');
+  if (name === null) return;
+  const cleanName = name.trim().slice(0, 40);
+  if (!cleanName) { notify('Enter a name for your preset.'); return; }
+  const prefs = Object.fromEntries(PRESET_FIELDS.map((key) => [key, state.prefs[key]]));
+  state.customPresets.push({ id: `custom-${Date.now()}`, name: cleanName, prefs });
+  const saved = save();
+  render();
+  if (saved) notify(`Preset “${cleanName}” saved.`);
+}
+
+function deleteSelectedPreset() {
+  const id = $('#plan-preset').value;
+  const preset = state.customPresets.find((entry) => entry.id === id);
+  if (!preset) return;
+  state.customPresets = state.customPresets.filter((entry) => entry.id !== id);
+  const saved = save();
+  render();
+  if (saved) notify(`Preset “${preset.name}” deleted.`);
+}
+
+function addToSession(id) {
+  const target = items.find((a) => a.id === id);
+  if (!target || !isActive(state, target)) return;
+  const plan = state.plan || buildPlan(items, state, state.prefs, state.rotation);
+  if (plan.runs.some((run) => run.achievementIds.includes(id))) {
+    notify('That achievement is already in this session.');
+    return;
+  }
+  const run = {
+    title: target.heist,
+    category: 'My pick',
+    achievementIds: [id],
+    minutes: runMinutes([target], state.prefs),
+    why: 'Added from your achievement list.',
+    briefing: describeRun([target], state.prefs),
+    locked: true,
+  };
+  state.plan = { ...plan, runs: [run, ...plan.runs], minutes: plan.minutes + run.minutes };
+  const saved = save();
+  render();
+  if (saved) notify(`${target.name} added to this session and kept when you reshuffle.`);
+}
+
+function toggleRunLock(index) {
+  const run = state.plan?.runs[index];
+  if (!run) return;
+  run.locked = !run.locked;
+  const saved = save();
+  render();
+  if (saved) notify(run.locked ? 'Run kept when you reshuffle.' : 'Run can change when you reshuffle.');
+}
+
+function renderActiveSession() {
+  if (!state.activeSession) return;
+  const byId = new Map(items.map((a) => [a.id, a]));
+  const runs = state.plan?.runs || [];
+  $('#active-session-content').innerHTML = runs.filter((run) => run.achievementIds.length).map((run) => `
+    <section class="active-run">
+      <h3>${esc(run.title)} <small>about ${run.minutes} min</small></h3>
+      ${run.achievementIds.map((id) => {
+    const a = byId.get(id);
+    if (!a) return '';
+    return `<label class="active-target ${state.completed[id] ? 'done' : ''}">
+        <input class="check" type="checkbox" data-check="${esc(id)}" ${state.completed[id] ? 'checked' : ''}>
+        <span><strong>${esc(a.name)}</strong><small>${esc(a.description)}</small>${(run.briefing || []).map((line) => `<em>${esc(line)}</em>`).join('')}</span>
+      </label>`;
+  }).join('')}
+    </section>`).join('') || '<p class="empty-state">No active targets. Add one from the vault or finish this session.</p>';
+  updateSessionTimer();
+}
+
+function updateSessionTimer() {
+  if (!state.activeSession) return;
+  const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(state.activeSession.startedAt)) / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainder = seconds % 60;
+  $('#session-timer').textContent = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;
+}
+
+function startSession() {
+  if (!state.activeSession) {
+    state.activeSession = {
+      startedAt: new Date().toISOString(),
+      initialCompleted: { ...state.completed },
+    };
+    save();
+  }
+  renderActiveSession();
+  $('#session-dialog').showModal();
+  clearInterval(sessionTimer);
+  sessionTimer = setInterval(updateSessionTimer, 1000);
+}
+
+function finishSession() {
+  if (!state.activeSession) return;
+  const startedAt = Date.parse(state.activeSession.startedAt);
+  const minutes = Math.max(1, Math.round((Date.now() - startedAt) / 60000));
+  const initial = state.activeSession.initialCompleted || {};
+  const newlyCompleted = items.filter((a) => state.completed[a.id] && !initial[a.id]);
+  state.history.push({
+    endedAt: new Date().toISOString(),
+    minutes,
+    completed: newlyCompleted.length,
+    heists: [...new Set(newlyCompleted.map((a) => a.heist))],
+  });
+  state.history = state.history.slice(-50);
+  state.activeSession = null;
+  clearInterval(sessionTimer);
+  const saved = save();
+  render();
+  $('#session-dialog').close();
+  if (saved) notify(`Session saved: ${plural(newlyCompleted.length, 'achievement')} in ${minutes} minutes.`);
 }
 
 function download(name, content, type = 'application/json') {
@@ -646,8 +1015,10 @@ async function copyOrDownload(text, filename, successMessage) {
 function backup() {
   backedUpAt = new Date().toISOString();
   download('the-completion-job-backup.json', JSON.stringify({ format: 'the-completion-job', version: 1, exportedAt: backedUpAt, dataset, state }, null, 2));
-  save();
-  notify('Backup downloaded. Keep it somewhere safe.');
+  const saved = save();
+  notify(saved
+    ? 'Backup downloaded. Keep it somewhere safe.'
+    : `Backup downloaded, but this tab could not save to browser storage. ${storageConflict ? 'Reload before continuing.' : 'Check available browser storage.'}`);
 }
 
 function fillPreferences() {
@@ -657,6 +1028,7 @@ function fillPreferences() {
     if (!el) continue;
     if (el.type === 'checkbox') el.checked = value; else el.value = value ?? '';
   }
+  renderHeistEstimates();
 }
 
 function restore(input, extraPrefs = {}, profile) {
@@ -682,11 +1054,11 @@ function restore(input, extraPrefs = {}, profile) {
   }
   items = dataset.achievements;
   state.plan ||= buildPlan(items, state, state.prefs, state.rotation);
-  save();
+  const saved = save();
   visible = PAGE_SIZE;
   breakdownExpanded = false;
   render();
-  return changes;
+  return { changes, saved };
 }
 
 function namesList(list, limit = 25) {
@@ -718,8 +1090,12 @@ async function importFile(file, errorEl, extraPrefs) {
   try {
     if (file.size > 8 * 1024 * 1024) throw Error('Choose a JSON file smaller than 8 MB.');
     if (!/\.json$/i.test(file.name) && !/json/.test(file.type)) throw Error('Choose a .json file. Saved web pages (.html) only contain the rows that were on screen.');
-    const changes = restore(JSON.parse(await file.text()), extraPrefs);
-    return { changes };
+    const input = JSON.parse(await file.text());
+    if (input?.format === 'the-completion-job' && dataset && !window.confirm(
+      'Restoring this backup replaces the current list, checkmarks, notes, plans and settings in this browser. Export a backup first if you want to keep them. Continue?',
+    )) return false;
+    const { changes, saved } = restore(input, extraPrefs);
+    return { changes, saved };
   } catch (error) {
     errorEl.textContent = error instanceof SyntaxError ? 'That file is not valid JSON. If you saved the Steam API page, make sure you saved the raw response, not a web page.' : error.message;
     return false;
@@ -767,8 +1143,8 @@ async function refreshFromSteam({ steam = state.prefs.steam, extraPrefs = {}, er
     // Steam's stats feed knows the Infamy rank, so the preference follows it rather than being typed in.
     const profile = cleanProfile(data.profile);
     const fromSteam = profile?.infamy !== null && profile?.infamy !== undefined ? { infamy: profile.infamy } : {};
-    const changes = restore(data, { steam: id, ...extraPrefs, ...fromSteam }, profile);
-    return { changes };
+    const { changes, saved } = restore(data, { steam: id, ...extraPrefs, ...fromSteam }, profile);
+    return { changes, saved };
   } catch (error) {
     if (errorEl) errorEl.textContent = error.message;
     else if (!quiet || navigator.onLine) notify(error.message);
@@ -784,16 +1160,22 @@ async function refreshAndReport(button) {
   if (!result) return;
   const { unlocked, added, stillLocked } = result.changes;
   if (unlocked.length || added.length || stillLocked.length) showChanges(result.changes);
-  else notify(`Up to date with Steam. ${plural(dataset.counts.locked, 'achievement')} left.`);
+  if (!result.saved) notify('Steam updated this tab, but browser storage did not save it. Export a backup or reload before continuing.');
+  else if (!unlocked.length && !added.length && !stillLocked.length) notify(`Up to date with Steam. ${plural(dataset.counts.locked, 'achievement')} left.`);
 }
 
 function resetEverything() {
   try { localStorage.removeItem(STORAGE_KEY); } catch { /* storage unavailable */ }
+  storageRevision = null;
+  storageConflict = false;
   dataset = null;
   items = [];
-  state = { completed: {}, later: {}, notes: {}, prefs: cleanPrefs(DEFAULT_PREFS), rotation: 0, profile: null, plan: null };
+  state = { completed: {}, later: {}, notes: {}, tags: {}, prefs: cleanPrefs(DEFAULT_PREFS), rotation: 0, profile: null, plan: null, history: [], customPresets: [], activeSession: null };
   savedAt = null;
   backedUpAt = null;
+  saveFailed = false;
+  clearInterval(sessionTimer);
+  if ($('#session-dialog').open) $('#session-dialog').close();
   $('#landing-form').reset();
   setView('landing');
   notify('Everything on this browser has been removed.');
@@ -808,14 +1190,18 @@ function openImport() {
 // ---------- events ----------
 
 document.addEventListener('click', (e) => {
-  const target = e.target.closest('[data-view],[data-detail],[data-swap],[data-run-done],[data-unskip]');
+  const target = e.target.closest('[data-view],[data-detail],[data-swap],[data-run-done],[data-run-lock],[data-unskip],[data-choose-heist],[data-replacement],[data-close-swap]');
   if (!target) return;
   if (target.dataset.view) {
     const hasFilters = target.dataset.status || target.dataset.heist !== undefined;
     setView(target.dataset.view, hasFilters ? { status: target.dataset.status, heist: target.dataset.heist } : undefined);
   } else if (target.dataset.detail) detail(target.dataset.detail);
-  else if (target.dataset.swap) swap(Number(target.dataset.run), target.dataset.swap);
+  else if (target.dataset.swap) openSwap(Number(target.dataset.run), target.dataset.swap);
   else if (target.dataset.runDone !== undefined) toggleRun(Number(target.dataset.runDone));
+  else if (target.dataset.runLock !== undefined) toggleRunLock(Number(target.dataset.runLock));
+  else if (target.dataset.chooseHeist) updatePlanPrefs({ focusHeist: target.dataset.chooseHeist }, `${target.dataset.chooseHeist} is leading your session.`);
+  else if (target.dataset.replacement) commitSwap(target.dataset.replacement);
+  else if (target.hasAttribute('data-close-swap')) $('#swap-dialog').close();
   else if (target.dataset.unskip) updatePlanPrefs({ skipHeists: state.prefs.skipHeists.filter((h) => h !== target.dataset.unskip) }, `${target.dataset.unskip} is back in the running.`);
 });
 
@@ -827,8 +1213,32 @@ $('#go-vault').onclick = () => setView('vault');
 $('#profile-button').onclick = () => setView('preferences');
 $('#generate').onclick = () => window.scrollTo({ top: 0, behavior: 'smooth' });
 $('#generate-again').onclick = regenerate;
+for (const button of document.querySelectorAll('.quick-length')) {
+  button.onclick = () => updatePlanPrefs({ minutes: Number(button.dataset.minutes) }, `Session length set to ${button.textContent}.`);
+}
+$('#quick-minutes').onchange = (e) => {
+  const minutes = Number(e.target.value);
+  if (!Number.isInteger(minutes) || minutes < 15 || minutes > 480) {
+    e.target.value = state.prefs.minutes;
+    notify('Choose a session length from 15 to 480 minutes.');
+    return;
+  }
+  updatePlanPrefs({ minutes }, `Session length set to ${minutes} minutes.`);
+};
+$('#plan-preset').onchange = (e) => {
+  const preset = [...BUILTIN_PRESETS, ...state.customPresets].find((entry) => entry.id === e.target.value);
+  if (preset) applyPreset(preset);
+};
+$('#save-preset').onclick = savePreset;
+$('#delete-preset').onclick = deleteSelectedPreset;
+$('#start-session').onclick = startSession;
+$('#finish-session').onclick = finishSession;
+$('#close-session').onclick = () => $('#session-dialog').close();
+$('#swap-remove').onclick = () => commitSwap(null);
+$('#swap-dialog').addEventListener('close', () => { swapContext = null; });
 $('#plan-strategy').onchange = (e) => updatePlanPrefs({ strategy: e.target.value }, `${STRATEGIES[e.target.value]?.label || 'Balanced'} strategy. The plan has been rebuilt.`);
 $('#plan-mode').onchange = (e) => updatePlanPrefs({ modePref: e.target.value });
+$('#plan-max-difficulty').onchange = (e) => updatePlanPrefs({ maxDifficulty: e.target.value }, e.target.value === 'any' ? 'No difficulty limit.' : `Capped at ${e.target.value}.`);
 $('#plan-focus').onchange = (e) => updatePlanPrefs({ focusHeist: e.target.value }, e.target.value ? `${e.target.value} leads the session until you unpin it.` : 'The planner is choosing the heist again.');
 for (const id of ['plan-skip-add', 'pref-skip-add']) {
   $(`#${id}`).onchange = (e) => {
@@ -859,15 +1269,22 @@ $('#shortcuts-open').onclick = () => $('#shortcuts-dialog').showModal();
 $('#preferences-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const form = e.target;
+  const estimates = { ...state.prefs.heistMinutes };
+  for (const input of form.querySelectorAll('[data-heist-estimate]')) {
+    const minutes = Number(input.value);
+    if (input.value && Number.isInteger(minutes) && minutes >= 5 && minutes <= 240) estimates[input.dataset.heistEstimate] = minutes;
+    else delete estimates[input.dataset.heistEstimate];
+  }
+  const lockedRuns = state.plan?.runs.filter((run) => run.locked) || [];
   // Skipped heists are edited through their chips, so they come from the current prefs rather than the form.
-  state.prefs = cleanPrefs({ ...state.prefs, ...Object.fromEntries(new FormData(form)), variety: form.elements.variety.checked, infamyBreaks: form.elements.infamyBreaks.checked });
-  if (state.prefs.skipHeists.includes(state.prefs.focusHeist)) state.prefs.focusHeist = '';
+  state.prefs = cleanPrefs({ ...state.prefs, ...Object.fromEntries(new FormData(form)), heistMinutes: estimates, variety: form.elements.variety.checked, infamyBreaks: form.elements.infamyBreaks.checked });
+  if (!plannable(items, state, state.prefs).some((a) => a.heist === state.prefs.focusHeist)) state.prefs.focusHeist = '';
   state.rotation = 0;
-  state.plan = null;
-  save();
+  state.plan = buildPlan(items, state, state.prefs, state.rotation, lockedRuns);
+  const saved = save();
   render();
   fillPreferences();
-  notify('Preferences saved. Your plan is updated.');
+  if (saved) notify('Preferences saved. Your plan is updated.');
 });
 
 $('#how-open').onclick = () => $('#how-dialog').showModal();
@@ -892,12 +1309,15 @@ $('#fbi-open').onclick = async () => {
 };
 
 $('#import-file').onchange = async (e) => {
-  const result = await importFile(e.target.files[0], $('#import-error'));
+  const input = e.currentTarget;
+  const result = await importFile(input.files[0], $('#import-error'));
+  input.value = '';
   if (!result) return;
   $('#import-dialog').close();
   setView('board');
   if (result.changes) showChanges(result.changes);
-  else notify('Checklist imported and saved on this device.');
+  if (!result.saved) notify('Imported into this tab, but browser storage did not save it. Export a backup or reload before continuing.');
+  else if (!result.changes) notify('Checklist imported and saved on this device.');
 };
 $('#refresh-steam').onclick = (e) => refreshAndReport(e.currentTarget);
 $('#import-fetch').onclick = async (e) => {
@@ -907,7 +1327,8 @@ $('#import-fetch').onclick = async (e) => {
   setView('board');
   const { unlocked, added, stillLocked } = result.changes;
   if (unlocked.length || added.length || stillLocked.length) showChanges(result.changes);
-  else notify(`Up to date with Steam. ${plural(dataset.counts.locked, 'achievement')} left.`);
+  if (!result.saved) notify('Steam updated this tab, but browser storage did not save it. Export a backup or reload before continuing.');
+  else if (!unlocked.length && !added.length && !stillLocked.length) notify(`Up to date with Steam. ${plural(dataset.counts.locked, 'achievement')} left.`);
 };
 
 // Landing: name and Steam ID are optional and saved along with the first import.
@@ -921,12 +1342,17 @@ $('#landing-fetch').onclick = async (e) => {
   const result = await refreshFromSteam({ steam: prefs.steam, extraPrefs: prefs, errorEl: $('#landing-error'), button: e.currentTarget });
   if (!result) return;
   setView('board');
-  notify(state.prefs.player ? `Welcome, ${state.prefs.player}. Your board is ready.` : 'Your board is ready.');
+  notify(result.saved
+    ? state.prefs.player ? `Welcome, ${state.prefs.player}. Your board is ready.` : 'Your board is ready.'
+    : 'Steam list loaded into this tab, but browser storage did not save it. Export a backup or reload before continuing.');
 };
 $('#landing-file').onchange = async (e) => {
-  if (await importFile(e.target.files[0], $('#landing-error'), landingPrefs())) {
+  const result = await importFile(e.target.files[0], $('#landing-error'), landingPrefs());
+  if (result) {
     setView('board');
-    notify(state.prefs.player ? `Welcome, ${state.prefs.player}. Your board is ready.` : 'Your board is ready.');
+    notify(result.saved
+      ? state.prefs.player ? `Welcome, ${state.prefs.player}. Your board is ready.` : 'Your board is ready.'
+      : 'Imported into this tab, but browser storage did not save it. Export a backup or reload before continuing.');
   }
   e.target.value = '';
 };
@@ -935,9 +1361,12 @@ for (const type of ['dragenter', 'dragover']) dropZone.addEventListener(type, (e
 for (const type of ['dragleave', 'drop']) dropZone.addEventListener(type, () => dropZone.classList.remove('active'));
 dropZone.addEventListener('drop', async (e) => {
   e.preventDefault();
-  if (await importFile(e.dataTransfer.files[0], $('#landing-error'), landingPrefs())) {
+  const result = await importFile(e.dataTransfer.files[0], $('#landing-error'), landingPrefs());
+  if (result) {
     setView('board');
-    notify(state.prefs.player ? `Welcome, ${state.prefs.player}. Your board is ready.` : 'Your board is ready.');
+    notify(result.saved
+      ? state.prefs.player ? `Welcome, ${state.prefs.player}. Your board is ready.` : 'Your board is ready.'
+      : 'Imported into this tab, but browser storage did not save it. Export a backup or reload before continuing.');
   }
 });
 
@@ -1010,6 +1439,7 @@ function init() {
   } catch {
     notify('Saved browser data could not be read.');
   }
+  storageRevision = typeof raw?.revision === 'string' ? raw.revision : null;
   if (raw?.dataset) {
     try {
       dataset = normalizeDataset(raw.dataset);
@@ -1026,16 +1456,18 @@ function init() {
     backedUpAt = typeof raw?.backedUpAt === 'string' ? raw.backedUpAt : null;
     setView('board');
     render();
+    if (state.activeSession) startSession();
     // Steam is the source of truth: pull the current list on every open and only speak up when something changed.
     if (STEAM_PROXY_URL && state.prefs.steam && navigator.onLine) {
       refreshFromSteam({ quiet: true }).then((result) => {
         if (!result) return;
         const { unlocked, added } = result.changes;
+        if (!result.saved) notify('Steam updated this tab, but browser storage did not save it. Export a backup or reload before continuing.');
         if (unlocked.length || added.length) showChanges(result.changes);
       });
     }
   } else {
-    state = { completed: {}, later: {}, notes: {}, prefs: cleanPrefs({ ...DEFAULT_PREFS, ...raw?.prefs }), rotation: 0, profile: null, plan: null };
+    state = { completed: {}, later: {}, notes: {}, tags: {}, prefs: cleanPrefs({ ...DEFAULT_PREFS, ...raw?.prefs }), rotation: 0, profile: null, plan: null, history: [], customPresets: [], activeSession: null };
     setView('landing');
   }
   setInterval(renderSaveStatus, 60000);

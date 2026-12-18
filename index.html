@@ -109,7 +109,7 @@
             </label>
             <p id="landing-error" class="error" role="alert"></p>
             <p class="fine-print file-only">Nothing is uploaded anywhere. The file is read in your browser and saved to its local storage.</p>
-            <p class="fine-print proxy-only" hidden>Fetching sends only your Steam ID to this site’s proxy, which asks Steam for your public achievement list. Files are read in your browser. Checkmarks, notes and plans never leave this device.</p>
+            <p class="fine-print proxy-only" hidden>Fetching sends only your Steam ID to this site’s proxy, which asks Steam for your public achievement list. Files are read in your browser. Your checkmarks, notes, tags, plans and session history stay on this device.</p>
           </form>
 
           <div class="panel landing-help">
@@ -146,8 +146,8 @@
       <section id="board-view" class="view" hidden>
         <div class="page-heading">
           <div>
-            <h1>Your next payday</h1>
-            <p>A clear route through the achievements you have left.</p>
+            <h1 id="board-title">Your next payday</h1>
+            <p id="board-description">A clear route through the achievements you have left.</p>
           </div>
           <div class="heading-actions">
             <button class="button secondary proxy-only" id="refresh-steam" hidden>Refresh from Steam</button>
@@ -167,16 +167,41 @@
               <button id="generate-again" class="button primary small">Show another option</button>
             </div>
           </div>
-          <div class="planner-controls" role="group" aria-label="Planner settings">
-            <label>Strategy<select id="plan-strategy"></select></label>
-            <label>Stealth or loud<select id="plan-mode"></select></label>
-            <label>Focus heist<select id="plan-focus"></select></label>
-            <label>Skip a heist<select id="plan-skip-add"></select></label>
+          <div class="session-toolbar">
+            <div class="quick-lengths" role="group" aria-label="Session length">
+              <span>How much time?</span>
+              <button type="button" class="quick-length" data-minutes="30">30 min</button>
+              <button type="button" class="quick-length" data-minutes="60">1 hour</button>
+              <button type="button" class="quick-length" data-minutes="90">90 min</button>
+              <button type="button" class="quick-length" data-minutes="120">2 hours</button>
+              <label class="sr-only" for="quick-minutes">Custom session length in minutes</label>
+              <input id="quick-minutes" type="number" min="15" max="480" step="5" inputmode="numeric" aria-label="Custom session length in minutes">
+            </div>
+            <div class="preset-controls">
+              <label>Plan style<select id="plan-preset"></select></label>
+              <button id="save-preset" class="button ghost small" type="button">Save as preset</button>
+              <button id="delete-preset" class="text-button" type="button" hidden>Delete preset</button>
+              <button id="start-session" class="button primary" type="button">Start session</button>
+            </div>
           </div>
-          <p id="plan-strategy-help" class="planner-help"></p>
-          <div id="plan-skips" class="chip-row" hidden></div>
-          <div class="session-meta"><span id="session-size"></span></div>
+          <details id="planner-options" class="planner-options">
+            <summary>Fine-tune this plan</summary>
+            <div class="planner-controls" role="group" aria-label="Planner settings">
+              <label>Strategy<select id="plan-strategy"></select></label>
+              <label>Stealth or loud<select id="plan-mode"></select></label>
+              <label>Maximum difficulty<select id="plan-max-difficulty"></select></label>
+              <label>Focus heist<select id="plan-focus"></select></label>
+              <label>Skip a heist<select id="plan-skip-add"></select></label>
+            </div>
+            <p id="plan-strategy-help" class="planner-help"></p>
+            <div id="plan-skips" class="chip-row" hidden></div>
+          </details>
+          <div class="session-meta">
+            <span id="session-size"></span>
+            <p class="over-budget-note" id="over-budget-note" hidden></p>
+          </div>
           <div id="session-grid" class="session-grid"></div>
+          <section id="contract-options" class="contract-options" aria-label="Other contracts"></section>
           <p class="planning-note">Each run says why it was picked. Runs are split so stealth and loud targets, and different days of a heist, never share one. Time estimates are rough. Read each run's briefing before you start.</p>
         </section>
 
@@ -242,6 +267,16 @@
             <div id="radar"></div>
           </section>
         </div>
+
+        <section class="board-section" aria-labelledby="history-heading">
+          <div class="section-heading">
+            <div>
+              <h2 id="history-heading">Session history</h2>
+              <p>Your recent runs, kept on this device.</p>
+            </div>
+          </div>
+          <div id="session-history" class="session-history"></div>
+        </section>
       </section>
 
       <!-- Achievement vault -->
@@ -301,12 +336,14 @@
             <p id="steam-help" class="form-help wide">The part after <code>steamcommunity.com/id/</code> or <code>/profiles/</code>. <span class="file-only">Used only to link to your achievements page; nothing is fetched automatically.</span><span class="proxy-only" hidden>Used to refresh your list from Steam each time the app opens and to link to your profile.</span></p>
             <label>Current Infamy rank<input name="infamy" type="number" min="0" max="500" inputmode="numeric" placeholder="Set your current rank" aria-describedby="infamy-help"></label>
             <p id="infamy-help" class="form-help wide"></p>
-            <label>Playstyle<select name="playstyle"><option value="solo">Solo</option><option value="crew">With a crew</option></select></label>
+            <label>Playstyle<select name="playstyle"><option value="solo">Solo</option><option value="solo-mod">Solo with a mod</option><option value="duo">Duo</option><option value="crew">Full crew</option></select></label>
             <label>Comfortable difficulty<select name="difficulty"><option>Normal</option><option>Hard</option><option>Very Hard</option><option>OVERKILL</option><option>Mayhem</option><option>Death Wish</option><option>Death Sentence</option></select></label>
+            <label>Maximum difficulty<select name="maxDifficulty"><option value="any">Any difficulty</option><option>Normal</option><option>Hard</option><option>Very Hard</option><option>OVERKILL</option><option>Mayhem</option><option>Death Wish</option><option>Death Sentence</option></select></label>
             <label>Session length (minutes)<input name="minutes" type="number" min="15" max="480" step="5" inputmode="numeric" required></label>
             <label>Targets per batch<input name="batchSize" type="number" min="1" max="30" inputmode="numeric" required></label>
-            <label class="wide">DLC owned<input name="dlc" maxlength="300" placeholder="All DLC, or list the ones you own"></label>
+            <label class="wide">DLC you do not own<input name="dlc" maxlength="300" placeholder="Comma-separated DLC names"></label>
             <label class="wide">Mods and other notes<textarea name="mods" maxlength="1500" rows="3" placeholder="Solo mods, pacing notes, anything worth remembering"></textarea></label>
+            <p class="form-help wide">DLC names are checked against descriptions as reminders only; the planner never excludes a target based on a text match.</p>
           </div>
           <h3 class="form-section">How heists are chosen</h3>
           <p class="form-help">The same controls sit above the plan on the board. Changes there apply straight away; here they apply when you save.</p>
@@ -320,12 +357,20 @@
           </div>
           <label class="check-setting"><input type="checkbox" name="variety"> Mix easier jobs, heist objectives, and one harder challenge</label>
           <label class="check-setting"><input type="checkbox" name="infamyBreaks"> Add small Infamy breaks between achievement batches</label>
+          <h3 class="form-section">Personal time estimates</h3>
+          <p class="form-help">Optional full-run estimates override the planner's rough timing for a heist. These are never learned automatically.</p>
+          <div id="heist-estimates" class="form-grid"></div>
+          <h3 class="form-section">Appearance</h3>
+          <div class="form-grid">
+            <label>Information density<select name="density"><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select></label>
+            <label>Text size<select name="textScale"><option value="normal">Standard</option><option value="large">Larger</option></select></label>
+          </div>
           <button class="button primary" type="submit">Save preferences</button>
         </form>
 
         <div class="panel">
           <h2>Your data, your backup</h2>
-          <p>Checkmarks, notes, plans and preferences are saved in this browser every time you change them. They do not change your Steam achievements. Export a backup to move devices or protect your progress.</p>
+          <p>Checkmarks, notes, tags, plans, presets, session history and preferences are saved in this browser. Active sessions survive a reload. They do not change your Steam achievements. Export a backup to move devices or protect your progress.</p>
           <div class="button-row">
             <button id="export-backup" class="button secondary">Export backup</button>
             <button id="import-settings" class="button secondary">Import / restore</button>
@@ -362,17 +407,44 @@
     <div id="detail-content"></div>
   </dialog>
 
+  <dialog id="swap-dialog" class="modal" aria-labelledby="swap-title">
+    <form method="dialog"><button class="close-button" aria-label="Close swap choices">×</button></form>
+    <h2 id="swap-title">Choose a replacement</h2>
+    <p class="form-help">Only targets compatible with this run are listed.</p>
+    <div id="swap-options" class="swap-options"></div>
+    <div class="detail-actions">
+      <button id="swap-remove" class="text-button" type="button">Remove this target</button>
+      <button class="button secondary" type="button" data-close-swap>Keep current target</button>
+    </div>
+  </dialog>
+
+  <dialog id="session-dialog" class="session-dialog" aria-labelledby="session-dialog-title">
+    <div class="session-dialog-header">
+      <div>
+        <p class="job-kicker">ACTIVE SESSION</p>
+        <h2 id="session-dialog-title">Your contracts</h2>
+      </div>
+      <output id="session-timer" class="session-timer" aria-live="off">00:00</output>
+    </div>
+    <div id="active-session-content"></div>
+    <div class="detail-actions">
+      <button id="finish-session" class="button primary" type="button">Finish session</button>
+      <button id="close-session" class="button ghost" type="button">Keep session running</button>
+    </div>
+  </dialog>
+
   <dialog id="how-dialog" class="modal large-modal" aria-labelledby="how-title">
     <form method="dialog"><button class="close-button" aria-label="Close">×</button></form>
     <h2 id="how-title">How the planner works</h2>
-    <p>Everything happens in your browser, from the text of the achievements themselves. Nothing is sent anywhere.</p>
+    <p>Planning and progress stay in your browser. If you choose Fetch from Steam, only your Steam ID is sent to this site’s proxy to request your public achievement list.</p>
     <dl class="how-list">
-      <div><dt>Reading each achievement</dt><dd>The description is scanned for the heist name, the difficulty and whether it says "or above", stealth or loud wording, the day of a multi-day heist, time limits, loadout restrictions ("using only", "without using"), and crew wording.</dd></div>
+      <div><dt>Reading each achievement</dt><dd>The description is scanned for the heist name, difficulty, approach, day, time limits, loadout restrictions, and crew wording. DLC names you list are matched against descriptions as reminders only; they never exclude a target.</dd></div>
       <div><dt>Splitting runs</dt><dd>Targets on the same heist are grouped, then split so a stealth target never shares a run with a loud one, and different days stay separate. Each run says which difficulty covers every target in it.</dd></div>
-      <div><dt>Choosing the heist</dt><dd>Every possible run is scored under your strategy: how many targets share it, minutes per target, whether it clears the heist or nearly does, how far above your comfortable difficulty it sits, how commonly its targets are unlocked (when the list carries that), crew wording when you play solo, and whether it matches your stealth or loud preference. The best-scoring run leads the session and its card says why. <strong>Show another option</strong> cycles through the top few instead of working down to the weakest.</dd></div>
-      <div><dt>Steering it</dt><dd>Pin a focus heist to put it first regardless of score. Skip heists you do not feel like playing and they leave the plan entirely. "Stealth only" or "Loud only" removes the other kind; "Prefer" just tilts the ranking.</dd></div>
-      <div><dt>Fitting your session</dt><dd>Each target gets a rough time estimate from its type and conditions. Targets that share a run only add a few minutes each. Runs are added until your session length or batch size is used up.</dd></div>
+      <div><dt>Choosing the heist</dt><dd>Every possible run is scored under your strategy: shared targets, time, heist progress, difficulty comfort, unlock rarity, crew wording, and approach preference. A maximum difficulty is a hard limit. The board explains the leading run and offers other contracts to compare.</dd></div>
+      <div><dt>Steering it</dt><dd>Pin a focus heist, skip heists, or choose a mode. "Stealth only" and "Loud only" remove the other kind; "Prefer" only tilts the ranking. Keep a run locked while reshuffling, or choose a compatible replacement.</dd></div>
+      <div><dt>Fitting your session</dt><dd>Each target gets a rough time estimate from its type and conditions. Targets that share a run only add a few minutes each. Optional per-heist estimates override the rough timing. Runs are added until your session length or batch size is used up.</dd></div>
       <div><dt>Keeping it varied</dt><dd>With variety on, a session starts with one or two quick objectives, puts the best heist run next, adds at most one hard challenge (not under Easy wins), then fills with other heists. Infamy breaks go at the end.</dd></div>
+      <div><dt>Session history</dt><dd>Start a timer, keep it running across reloads, then finish to record elapsed time and new checkmarks. History stays on this device and never trains time estimates automatically.</dd></div>
       <div><dt>What it cannot know</dt><dd>Whether two targets on the same heist can be earned in the same run, whether a solo mod covers a crew achievement, or how long a run will take you. Treat the briefing as a checklist.</dd></div>
     </dl>
   </dialog>
