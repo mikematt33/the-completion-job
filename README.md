@@ -152,7 +152,7 @@ What the proxy sees: the Steam ID and the usual request metadata. It stores noth
 
 ## Hosting on GitHub Pages
 
-A workflow in `.github/workflows/pages.yml` deploys the site on every push to `main`. It runs the tests first, copies only the files the browser needs into a staging folder, stamps the service worker's cache name with the commit hash so visitors pick up the new version, and publishes with the official Pages actions.
+A workflow in `.github/workflows/pages.yml` deploys the site on every push to `main`. The `test` job runs the tests, stages only the files the browser needs, stamps the service worker's cache name with the commit hash, and uploads the site. The `deploy` job waits for that job to finish before publishing. If only deployment fails, use **Re-run failed jobs** while the artifact is still available to retry without uploading it again.
 
 To turn it on: Settings → Pages → Build and deployment → Source → **GitHub Actions**. The first push to `main` after that deploys the site; the workflow can also be run by hand from the Actions tab.
 
