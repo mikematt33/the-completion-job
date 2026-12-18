@@ -2,7 +2,11 @@ import {
   DEFAULT_PREFS, DIFFICULTIES, KIND_LABELS, GENERAL, SKULLS, NO_DIFFICULTY, MODE_LABELS, STRATEGIES, MODE_PREFS,
   cleanPrefs, normalizeDataset, compareDatasets, buildPlan, runMinutes, describeRun, describePick,
   swapTarget, swapCandidates, heistBreakdown, planToText, isActive, plannable, steamProfileUrl,
+  describeOverage, runOverages, difficultiesCompatible,
 } from './planner.js';
+import { guideFor, sourceFor, GUIDE_CHECKED } from './guides.js';
+import { cleanBaseline, historyEntry, nextFocus } from './session.js';
+import { createLookupGuard, refreshLookup } from './steam.js';
 
 const STORAGE_KEY = 'the-completion-job.v1';
 const PAGE_SIZE = 30;
@@ -30,7 +34,6 @@ let savedAt = null;
 let backedUpAt = null;
 let storageRevision = null;
 let storageConflict = false;
-let fetching = false;
 let saveFailed = false;
 let swapContext = null;
 let sessionTimer;
@@ -175,7 +178,7 @@ function cleanState(raw, ds) {
       prefs: Object.fromEntries(PRESET_FIELDS.filter((key) => key in preset.prefs).map((key) => [key, preset.prefs[key]])),
     }));
   const activeSession = raw?.activeSession && typeof raw.activeSession.startedAt === 'string' && Number.isFinite(Date.parse(raw.activeSession.startedAt))
-    ? { startedAt: raw.activeSession.startedAt, initialCompleted: flags(raw.activeSession.initialCompleted) }
+    ? { startedAt: raw.activeSession.startedAt, initialCompleted: cleanBaseline(raw.activeSession.initialCompleted) }
     : null;
   return {
     completed,
@@ -220,7 +223,8 @@ function restorePlan(rawPlan, catalogue = items, st = state, prefs = state?.pref
         title: r.title.slice(0, 150),
         category: String(r.category || 'Your plan').slice(0, 50),
         why: String(r.why || '').slice(0, 3000),
-        briefing: trimmed && targets.length ? describeRun(targets, prefs) : r.briefing.filter((l) => typeof l === 'string').map((l) => l.slice(0, 300)),
+        // Rebuilt from the targets so a saved briefing can never claim a difficulty that no longer covers them.
+        briefing: targets.length ? describeRun(targets, prefs) : r.briefing.filter((l) => typeof l === 'string').map((l) => l.slice(0, 300)),
         achievementIds,
         minutes: trimmed ? runMinutes(targets, prefs) : Number.isFinite(r.minutes) ? r.minutes : 0,
         locked: Boolean(r.locked),
@@ -228,6 +232,10 @@ function restorePlan(rawPlan, catalogue = items, st = state, prefs = state?.pref
     })
     .filter((r, i) => r.achievementIds.length || !rawPlan.runs[i].achievementIds.length);
   if (!runs.length) return null;
+  // A plan saved before runs were split by difficulty may hold targets that cannot share one; rebuild it unless the player kept the run.
+  const mixed = runs.some((r) => !r.locked && ['Heist focus', 'Another job'].includes(r.category)
+    && !difficultiesCompatible(r.achievementIds.map((id) => byId.get(id))));
+  if (mixed) return null;
   const rawPick = rawPlan.pick;
   const pick = rawPick && Number.isInteger(rawPick.index) && Number.isInteger(rawPick.of) && rawPick.index >= 1 && rawPick.of >= 0
     ? { index: rawPick.index, of: rawPick.of, pinned: Boolean(rawPick.pinned) }
@@ -248,6 +256,7 @@ function restorePlan(rawPlan, catalogue = items, st = state, prefs = state?.pref
           mode: ['stealth', 'loud', 'any'].includes(alternative.mode) ? alternative.mode : 'any',
           targets: Number.isInteger(alternative.targets) ? Math.max(0, Math.min(5000, alternative.targets)) : 0,
           minutes: Number.isInteger(alternative.minutes) ? Math.max(0, Math.min(480, alternative.minutes)) : 0,
+          over: Number.isInteger(alternative.over) ? Math.max(0, Math.min(480, alternative.over)) : 0,
           why: typeof alternative.why === 'string' ? alternative.why.slice(0, 300) : '',
         }))
       : null,
@@ -383,6 +392,26 @@ function renderHero() {
   renderSaveStatus();
 }
 
+/** Compact summary for small screens: the lead contract, overall progress and the session button, ahead of the full plan. */
+function renderOverview() {
+  const checked = Object.keys(state.completed).length;
+  const { total, unlocked: steamUnlocked } = dataset.counts;
+  const percent = total ? (100 * (steamUnlocked + checked)) / total : 100;
+  const lead = (state.plan?.runs || []).find((run) => run.achievementIds.length);
+  const complete = dataset.counts.locked === 0;
+  $('#mobile-next-title').textContent = lead ? lead.title : complete ? 'Job complete' : 'Nothing queued';
+  $('#mobile-next-meta').textContent = lead
+    ? `${plural(lead.achievementIds.length, 'target')}${lead.minutes ? ` · about ${lead.minutes} min` : ''}`
+    : complete ? 'Every achievement is unlocked.' : 'Check the vault or your limits.';
+  $('#mobile-percent').textContent = `${percent.toFixed(1)}%`;
+  $('#mobile-left').textContent = `${(items.length - checked).toLocaleString()} left`;
+  $('#mobile-unlocked').style.width = `${total ? (100 * steamUnlocked) / total : 0}%`;
+  $('#mobile-checked').style.width = `${total ? (100 * checked) / total : 0}%`;
+  $('#mobile-progress-bar').setAttribute('aria-label', `${percent.toFixed(1)} percent complete`);
+  $('#mobile-start').disabled = $('#start-session').disabled;
+  $('#mobile-start').textContent = $('#start-session').textContent;
+}
+
 function renderBreakdown() {
   const rows = heistBreakdown(items, state);
   const withWork = rows.filter((r) => r.remaining > 0);
@@ -422,16 +451,16 @@ function renderPlan() {
   $('#session-size').textContent = targetCount
     ? `${plural(targetCount, 'target')}, about ${minutes} min planned for a ${budget}-minute session${doneCount ? `, ${doneCount} done` : ''}${hidden ? ` · ${plural(hidden, 'target')} hidden by your limits or skips` : ''}`
     : '';
-  $('#over-budget-note').hidden = minutes <= budget;
-  $('#over-budget-note').textContent = minutes > budget
-    ? `This plan uses ${minutes} minutes, ${minutes - budget} over the session length. Unlock a run or choose more time.`
-    : '';
+  const overNote = describeOverage(state.plan);
+  $('#over-budget-note').hidden = !overNote;
+  $('#over-budget-note').textContent = overNote;
   $('#copy-plan').disabled = $('#print-plan').disabled = !targetCount;
   $('#start-session').disabled = !targetCount;
   $('#start-session').textContent = state.activeSession ? 'Resume session' : 'Start session';
   $('#quick-minutes').value = state.prefs.minutes;
   for (const button of document.querySelectorAll('.quick-length')) button.setAttribute('aria-pressed', String(Number(button.dataset.minutes) === state.prefs.minutes));
 
+  const overages = runOverages(state.plan);
   const seenHeists = new Set([state.prefs.focusHeist]);
   const alternatives = (state.plan.alternatives || []).filter((alternative) => {
     if (seenHeists.has(alternative.heist)) return false;
@@ -444,6 +473,7 @@ function renderPlan() {
       <button class="contract-option" type="button" data-choose-heist="${esc(alternative.heist)}">
         <span class="contract-option-main"><strong>${esc(alternative.heist)}</strong><small>${plural(alternative.targets, 'target')} · about ${alternative.minutes} min${alternative.mode !== 'any' ? ` · ${MODE_LABELS[alternative.mode]}` : ''}</small></span>
         <span class="contract-option-why">${esc(alternative.why || 'A good fit for your remaining list.')}</span>
+        ${alternative.over ? `<span class="over-flag">Needs ${alternative.over} more min than your session</span>` : ''}
         <span class="contract-option-action">Choose</span>
       </button>`).join('')}</div>` : '';
 
@@ -457,7 +487,7 @@ function renderPlan() {
       <div class="job-top">
         <div class="job-kicker"><span>Run ${i + 1} · ${esc(run.category)}</span>${peak ? skulls(peak, { label: false }) : ''}</div>
         <h3>${esc(run.title)}</h3>
-        <p class="job-sub">${targets.length ? `${plural(targets.length, 'achievement')}${run.minutes ? ` · about ${run.minutes} min` : ''}` : 'Small steps between batches'}</p>
+        <p class="job-sub">${targets.length ? `${plural(targets.length, 'achievement')}${run.minutes ? ` · about ${run.minutes} min` : ''}` : 'Small steps between batches'}${overages[i] ? ` · <span class="over-flag">${overages[i]} min over</span>` : ''}</p>
       </div>
       ${targets.length ? `<div class="job-items">${targets.map((a) => `
         <div class="job-target ${state.completed[a.id] ? 'done' : ''}">
@@ -680,6 +710,7 @@ function render() {
   renderHero();
   renderBreakdown();
   renderPlan();
+  renderOverview();
   renderActivity();
   renderRadar();
   renderSessionHistory();
@@ -689,6 +720,35 @@ function render() {
 }
 
 // ---------- achievement details ----------
+
+const sourceLink = (id) => {
+  const source = sourceFor(id);
+  return source ? `<a href="${esc(source.url)}" target="_blank" rel="noopener noreferrer">${esc(source.label)} ↗</a>` : '';
+};
+
+/** The optional solo guide for one achievement. Anything the guide does not verify is shown as such. */
+function guideSection(a) {
+  const guide = guideFor(a);
+  if (!guide) return '';
+  const crew = guide.crew;
+  const soloMod = guide.soloMod;
+  return `<section class="guide-box" aria-labelledby="guide-title">
+    <h3 id="guide-title">Solo guide <small>sources checked ${esc(GUIDE_CHECKED)}</small></h3>
+    <dl>
+      <dt>Setup</dt>
+      <dd>${guide.setup.length ? `<ul>${guide.setup.map((step) => `<li>${esc(step.text)} ${sourceLink(step.source)}</li>`).join('')}</ul>` : '<span class="unknown">Not verified.</span>'}</dd>
+      <dt>Crew needed</dt>
+      <dd>${crew ? `${crew.players ? `${crew.players} players. ` : ''}${esc(crew.note)} ${sourceLink(crew.source)}` : '<span class="unknown">Not verified.</span>'}</dd>
+      <dt>Solo mod</dt>
+      <dd>${soloMod
+    ? `<strong>${esc(soloMod.mod)} ${esc(soloMod.version)}</strong>: ${esc(soloMod.note)} <em>Documented by the mod’s author, not tested here against the current game.</em> ${soloMod.sources.map(sourceLink).join(' ')}`
+    : '<span class="unknown">No solo mod support verified.</span>'}</dd>
+      <dt>Same-run pairings</dt>
+      <dd>${guide.pairs.length ? `<ul>${guide.pairs.map((pair) => `<li>${esc(pair.name)}: ${esc(pair.note)} ${sourceLink(pair.source)}</li>`).join('')}</ul>` : '<span class="unknown">None confirmed.</span>'}</dd>
+    </dl>
+    <p class="fine-print">Only what the linked sources state is listed. Anything missing is unknown, not ruled out.</p>
+  </section>`;
+}
 
 function detail(id) {
   const a = items.find((x) => x.id === id);
@@ -712,6 +772,7 @@ function detail(id) {
       ${a.global_unlock_percentage ? `<span class="tag">${esc(a.global_unlock_percentage)} of players have it</span>` : ''}
     </div>
     ${a.crew ? '<div class="info-box">This description mentions a crew condition. Check whether your solo mod supports this exact achievement before attempting it.</div>' : ''}
+    ${guideSection(a)}
     ${a.restrictions.length ? `<p class="detail-restrictions">Loadout: ${a.restrictions.map(esc).join('; ')}.</p>` : ''}
     <div class="detail-links">
       <a class="text-button" href="${wiki}" target="_blank" rel="noopener noreferrer">Look it up on the PAYDAY wiki ↗</a>
@@ -918,7 +979,8 @@ function addToSession(id) {
   state.plan = { ...plan, runs: [run, ...plan.runs], minutes: plan.minutes + run.minutes };
   const saved = save();
   render();
-  if (saved) notify(`${target.name} added to this session and kept when you reshuffle.`);
+  const over = Math.max(0, state.plan.minutes - state.plan.budget);
+  if (saved) notify(`${target.name} added to this session and kept when you reshuffle.${over ? ` The plan is now ${over} min over your session.` : ''}`);
 }
 
 function toggleRunLock(index) {
@@ -932,9 +994,14 @@ function toggleRunLock(index) {
 
 function renderActiveSession() {
   if (!state.activeSession) return;
+  const box = $('#active-session-content');
+  const checkIds = () => [...box.querySelectorAll('[data-check]')].map((input) => input.dataset.check);
+  // The checklist is rebuilt on every change, which would drop keyboard focus; remember where it was.
+  const focusedId = box.contains(document.activeElement) ? document.activeElement.dataset.check : undefined;
+  const before = focusedId === undefined ? [] : checkIds();
   const byId = new Map(items.map((a) => [a.id, a]));
   const runs = state.plan?.runs || [];
-  $('#active-session-content').innerHTML = runs.filter((run) => run.achievementIds.length).map((run) => `
+  box.innerHTML = runs.filter((run) => run.achievementIds.length).map((run) => `
     <section class="active-run">
       <h3>${esc(run.title)} <small>about ${run.minutes} min</small></h3>
       ${run.achievementIds.map((id) => {
@@ -946,6 +1013,11 @@ function renderActiveSession() {
       </label>`;
   }).join('')}
     </section>`).join('') || '<p class="empty-state">No active targets. Add one from the vault or finish this session.</p>';
+  if (focusedId !== undefined) {
+    const next = nextFocus(before, focusedId, checkIds());
+    const control = next.kind === 'check' ? box.querySelector(`[data-check="${CSS.escape(next.id)}"]`) : $('#finish-session');
+    control?.focus({ preventScroll: next.kind === 'check' && next.id === focusedId });
+  }
   updateSessionTimer();
 }
 
@@ -974,23 +1046,15 @@ function startSession() {
 
 function finishSession() {
   if (!state.activeSession) return;
-  const startedAt = Date.parse(state.activeSession.startedAt);
-  const minutes = Math.max(1, Math.round((Date.now() - startedAt) / 60000));
-  const initial = state.activeSession.initialCompleted || {};
-  const newlyCompleted = items.filter((a) => state.completed[a.id] && !initial[a.id]);
-  state.history.push({
-    endedAt: new Date().toISOString(),
-    minutes,
-    completed: newlyCompleted.length,
-    heists: [...new Set(newlyCompleted.map((a) => a.heist))],
-  });
+  const entry = historyEntry(items, state.completed, state.activeSession);
+  state.history.push(entry);
   state.history = state.history.slice(-50);
   state.activeSession = null;
   clearInterval(sessionTimer);
   const saved = save();
   render();
   $('#session-dialog').close();
-  if (saved) notify(`Session saved: ${plural(newlyCompleted.length, 'achievement')} in ${minutes} minutes.`);
+  if (saved) notify(`Session saved: ${plural(entry.completed, 'achievement')} in ${entry.minutes} minutes.`);
 }
 
 function download(name, content, type = 'application/json') {
@@ -1104,55 +1168,44 @@ async function importFile(file, errorEl, extraPrefs) {
 
 // ---------- Steam proxy ----------
 
-async function fetchSteam(steam) {
-  const url = `${STEAM_PROXY_URL}${STEAM_PROXY_URL.includes('?') ? '&' : '?'}steamid=${encodeURIComponent(steam)}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20000);
-  try {
-    const res = await fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store', signal: controller.signal });
-    const body = await res.json().catch(() => null);
-    if (!res.ok) throw Error(body?.error || `The Steam proxy answered ${res.status}.`);
-    return body;
-  } catch (error) {
-    if (error.name === 'AbortError') throw Error('Steam took too long to answer. Try again in a minute.');
-    if (error instanceof TypeError) throw Error('Could not reach the Steam proxy. Check your connection and try again.');
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
+const steamLookup = createLookupGuard();
+
+function steamUrl(steam) {
+  return `${STEAM_PROXY_URL}${STEAM_PROXY_URL.includes('?') ? '&' : '?'}steamid=${encodeURIComponent(steam)}`;
 }
 
 /**
  * Pulls the current list from Steam through the proxy and lays it over what is loaded.
  * `quiet` is the start-up refresh: it stays silent unless something changed or Steam refused.
+ * Signing out or clearing data cancels the request, and a reply that arrives anyway is dropped before it touches state.
  */
 async function refreshFromSteam({ steam = state.prefs.steam, extraPrefs = {}, errorEl = null, button = null, quiet = false } = {}) {
-  if (!STEAM_PROXY_URL || fetching) return false;
+  if (!STEAM_PROXY_URL || steamLookup.busy) return false;
   const id = cleanPrefs({ steam }).steam;
   if (!id) {
     if (errorEl) errorEl.textContent = 'Enter your Steam ID first.';
     else notify('Add your Steam ID in Preferences to refresh from Steam.');
     return false;
   }
-  fetching = true;
   const label = button?.textContent;
   if (button) { button.disabled = true; button.textContent = 'Fetching from Steam…'; }
   if (errorEl) errorEl.textContent = '';
-  try {
-    const data = await fetchSteam(id);
-    // Steam's stats feed knows the Infamy rank, so the preference follows it rather than being typed in.
-    const profile = cleanProfile(data.profile);
-    const fromSteam = profile?.infamy !== null && profile?.infamy !== undefined ? { infamy: profile.infamy } : {};
-    const { changes, saved } = restore(data, { steam: id, ...extraPrefs, ...fromSteam }, profile);
-    return { changes, saved };
-  } catch (error) {
-    if (errorEl) errorEl.textContent = error.message;
-    else if (!quiet || navigator.onLine) notify(error.message);
-    return false;
-  } finally {
-    fetching = false;
-    if (button) { button.disabled = false; button.textContent = label; }
+  const result = await refreshLookup(steamLookup, steamUrl(id), {
+    onEnd: () => { if (button) { button.disabled = false; button.textContent = label; } },
+    apply: (data) => {
+      // Steam's stats feed knows the Infamy rank, so the preference follows it rather than being typed in.
+      const profile = cleanProfile(data.profile);
+      const fromSteam = profile?.infamy !== null && profile?.infamy !== undefined ? { infamy: profile.infamy } : {};
+      const { changes, saved } = restore(data, { steam: id, ...extraPrefs, ...fromSteam }, profile);
+      return { changes, saved };
+    },
+  });
+  if (result.status === 'applied') return result.value;
+  if (result.status === 'error') {
+    if (errorEl) errorEl.textContent = result.error.message;
+    else if (!quiet || navigator.onLine) notify(result.error.message);
   }
+  return false;
 }
 
 async function refreshAndReport(button) {
@@ -1165,6 +1218,7 @@ async function refreshAndReport(button) {
 }
 
 function resetEverything() {
+  steamLookup.cancel();
   try { localStorage.removeItem(STORAGE_KEY); } catch { /* storage unavailable */ }
   storageRevision = null;
   storageConflict = false;
@@ -1232,6 +1286,7 @@ $('#plan-preset').onchange = (e) => {
 $('#save-preset').onclick = savePreset;
 $('#delete-preset').onclick = deleteSelectedPreset;
 $('#start-session').onclick = startSession;
+$('#mobile-start').onclick = startSession;
 $('#finish-session').onclick = finishSession;
 $('#close-session').onclick = () => $('#session-dialog').close();
 $('#swap-remove').onclick = () => commitSwap(null);

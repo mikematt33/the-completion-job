@@ -1,3 +1,5 @@
+import { guideHints } from './guides.js';
+
 // Neutral defaults: the visitor fills in their own identity on first visit or in preferences.
 export const DEFAULT_PREFS = {
   player: '',
@@ -202,6 +204,13 @@ function boundedInt(v, min, max, fallback) {
   return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
 }
 
+// A saved list with nothing left to unlock: the totals must say so, otherwise an empty array is just a broken file.
+function isFinishedSnapshot(counts) {
+  const whole = (v) => typeof v === 'number' && Number.isInteger(v);
+  return Boolean(counts) && whole(counts.total) && whole(counts.unlocked) && whole(counts.locked)
+    && counts.total >= 1 && counts.total <= 100000 && counts.locked === 0 && counts.unlocked === counts.total;
+}
+
 export function cleanPrefs(p = {}) {
   return {
     player: String(p.player ?? DEFAULT_PREFS.player).trim().slice(0, 60),
@@ -230,7 +239,10 @@ export function cleanPrefs(p = {}) {
 
 export function normalizeDataset(input) {
   const source = input.achievements || input.playerstats?.achievements;
-  if (!Array.isArray(source) || !source.length || source.length > 5000) throw Error('Include an achievements array with 1–5,000 entries.');
+  const reported = input.counts || input.snapshot_counts;
+  if (!Array.isArray(source) || source.length > 5000) throw Error('Include an achievements array with 1–5,000 entries.');
+  // Only locked rows are stored, so a finished list is saved as an empty array plus totals that say everything is unlocked.
+  if (!source.length && !isFinishedSnapshot(reported)) throw Error('Include an achievements array with 1–5,000 entries.');
 
   const all = source.map((a) => {
     const name = a.displayName || a.name;
@@ -241,18 +253,20 @@ export function normalizeDataset(input) {
     const description = typeof a.description === 'string' && a.description.trim() ? a.description.trim().slice(0, 6000) : 'Steam did not provide a description for this achievement.';
     const status = a.status ?? (a.achieved === 0 ? 'locked' : a.achieved === 1 ? 'unlocked' : null);
     if (!['locked', 'unlocked'].includes(status)) throw Error('Every achievement must have status locked/unlocked or achieved 0/1.');
+    const apiName = a.apiname ?? a.apiName;
     return {
       name: name.trim(),
       description,
       status,
       global_unlock_percentage: typeof a.global_unlock_percentage === 'string' ? a.global_unlock_percentage.slice(0, 12) : null,
+      // Kept beside the id, never part of it, so checkmarks and notes saved without it still match.
+      apiName: typeof apiName === 'string' && /^[\w.-]{1,100}$/.test(apiName) ? apiName : null,
     };
   });
 
   if (new Set(all.map((a) => a.name)).size !== all.length) throw Error('The imported list contains duplicate names.');
 
   const locked = all.filter((a) => a.status === 'locked');
-  const reported = input.counts || input.snapshot_counts;
   if (reported?.locked !== undefined && Number(reported.locked) !== locked.length) {
     throw Error(`Incomplete list: the file reports ${reported.locked} locked achievements but contains ${locked.length}.`);
   }
@@ -292,9 +306,59 @@ export const isActive = (state, a) => !state.completed[a.id] && !state.later[a.i
 
 const rotate = (list, rotation) => (list.length ? list.slice(rotation % list.length).concat(list.slice(0, rotation % list.length)) : list);
 
+const range = (a) => {
+  const level = SKULLS[a.difficulty];
+  return level === undefined ? null : { min: level, max: a.orAbove ? Infinity : level };
+};
+
+/**
+ * Whether the targets can be played on one difficulty. An exact difficulty ("on the Normal difficulty") is fixed;
+ * "or above" only sets a minimum. Targets that name no difficulty fit anywhere.
+ */
+export function difficultiesCompatible(targets) {
+  let min = -Infinity;
+  let max = Infinity;
+  for (const a of targets) {
+    const r = range(a);
+    if (!r) continue;
+    min = Math.max(min, r.min);
+    max = Math.min(max, r.max);
+  }
+  return min <= max;
+}
+
+// Splits targets that share a heist, day and approach into the fewest groups that can each be played on one difficulty.
+// Exact difficulties anchor a group; minimums join the largest anchor that is high enough, or share a group of their own.
+function splitByDifficulty(group) {
+  if (difficultiesCompatible(group)) return [group];
+  const fixed = group.filter((a) => range(a) && !a.orAbove);
+  const minimums = group.filter((a) => range(a) && a.orAbove);
+  const anywhere = group.filter((a) => !range(a));
+  const anchors = new Map();
+  for (const a of fixed) {
+    if (!anchors.has(a.difficulty)) anchors.set(a.difficulty, []);
+    anchors.get(a.difficulty).push(a);
+  }
+  const groups = [...anchors.entries()]
+    .sort(([a, as], [b, bs]) => bs.length - as.length || SKULLS[a] - SKULLS[b])
+    .map(([level, targets]) => ({ level: SKULLS[level], targets }));
+  const spare = [];
+  for (const a of minimums.sort((x, y) => SKULLS[y.difficulty] - SKULLS[x.difficulty])) {
+    const open = groups.filter((g) => g.level >= SKULLS[a.difficulty]);
+    const home = open.reduce((best, g) => (!best || g.targets.length > best.targets.length ? g : best), null);
+    if (home) home.targets.push(a); else spare.push(a);
+  }
+  const result = groups.map((g) => g.targets);
+  if (spare.length) result.push(spare);
+  const largest = result.reduce((best, g) => (g.length > best.length ? g : best), result[0]);
+  largest.push(...anywhere);
+  return result;
+}
+
 /**
  * Splits one heist's targets into groups that can plausibly share a run:
- * same day, and not mixing stealth with loud. "Any" targets join the larger side.
+ * same day, not mixing stealth with loud, and a difficulty they can all be played on.
+ * "Any" targets join the larger side.
  */
 export function splitIntoRuns(targets) {
   const byDay = new Map();
@@ -310,9 +374,9 @@ export function splitIntoRuns(targets) {
     const any = group.filter((a) => a.mode === 'any');
     if (stealth.length && loud.length) {
       (stealth.length >= loud.length ? stealth : loud).push(...any);
-      runs.push(stealth, loud);
+      runs.push(...splitByDifficulty(stealth), ...splitByDifficulty(loud));
     } else {
-      runs.push([...stealth, ...loud, ...any]);
+      runs.push(...splitByDifficulty([...stealth, ...loud, ...any]));
     }
   }
   return runs.filter((r) => r.length).sort((a, b) => b.length - a.length);
@@ -328,22 +392,35 @@ export function runMinutes(targets, prefs) {
   return sorted[0].effort + sorted.slice(1).reduce((n, a) => n + Math.min(a.effort, 10), 0);
 }
 
-/** The lowest difficulty that satisfies every "X or above" target in a group, or the exact one named. */
+/**
+ * The difficulty to play a group on: the one that covers the most named targets, the highest when tied.
+ * `covers` is true only when that difficulty satisfies every target; `conflicts` names the ones it does not.
+ */
 export function requiredDifficulty(targets) {
-  const named = targets.filter((a) => a.difficulty !== NO_DIFFICULTY);
+  const named = targets.filter((a) => range(a));
   if (!named.length) return null;
-  const highest = named.reduce((best, a) => (SKULLS[a.difficulty] > SKULLS[best.difficulty] ? a : best));
-  const exact = named.filter((a) => !a.orAbove && a.difficulty !== highest.difficulty);
-  return { difficulty: highest.difficulty, conflicts: exact.map((a) => a.name) };
+  const meets = (level) => named.filter((a) => (a.orAbove ? SKULLS[a.difficulty] <= level : SKULLS[a.difficulty] === level));
+  const levels = [...new Set(named.map((a) => SKULLS[a.difficulty]))].sort((a, b) => b - a);
+  const best = levels.map((level) => ({ level, met: meets(level) })).reduce((top, c) => (c.met.length > top.met.length ? c : top));
+  const unmet = named.filter((a) => !best.met.includes(a));
+  return {
+    difficulty: DIFFICULTIES[best.level],
+    covers: !unmet.length,
+    exact: best.met.some((a) => !a.orAbove),
+    conflicts: unmet.map((a) => a.name),
+    unmet,
+  };
 }
+
+const needs = (a) => `${a.name} (${a.difficulty}${a.orAbove ? ' or above' : ' only'})`;
 
 /** Plain-language briefing for a run, built only from what the descriptions say. */
 export function describeRun(targets, prefs) {
   const lines = [];
   const req = requiredDifficulty(targets);
   if (req) {
-    lines.push(targets.length > 1 ? `Play on ${req.difficulty} to cover every target here.` : `Needs ${req.difficulty}${targets[0].orAbove ? ' or above' : ''}.`);
-    if (req.conflicts.length) lines.push(`${req.conflicts.join(' and ')} name${req.conflicts.length === 1 ? 's' : ''} an exact difficulty, so that one may need its own run.`);
+    if (req.covers) lines.push(targets.length > 1 ? `Play on ${req.difficulty} to cover every target here.` : `Needs ${req.difficulty}${targets[0].orAbove ? ' or above' : ''}.`);
+    else lines.push(`No single difficulty covers every target here. Play on ${req.difficulty} for the rest; ${req.unmet.map(needs).join(' and ')} need${req.unmet.length === 1 ? 's' : ''} a different difficulty, so ${req.unmet.length === 1 ? 'it needs' : 'they need'} a separate run.`);
     if (SKULLS[req.difficulty] > SKULLS[prefs.difficulty]) lines.push(`That is above your comfortable ${prefs.difficulty}.`);
   }
   const modes = new Set(targets.map((a) => a.mode).filter((m) => m !== 'any'));
@@ -366,6 +443,7 @@ export function describeRun(targets, prefs) {
   const dlcTerms = String(prefs.dlc || '').split(',').map((term) => term.trim()).filter(Boolean);
   const mentionedDlc = dlcTerms.filter((term) => targets.some((a) => a.description.toLowerCase().includes(term.toLowerCase())));
   if (mentionedDlc.length) lines.push(`Check DLC availability: ${mentionedDlc.join(', ')}.`);
+  lines.push(...guideHints(targets, prefs));
   return lines;
 }
 
@@ -466,18 +544,21 @@ export function buildPlan(items, state, prefs, rotation = 0, lockedRuns = []) {
     || (prefs.strategy === 'easy' ? a.effort - b.effort || (b.rarity ?? 0) - (a.rarity ?? 0) : 0));
 
   // Takes as many of `choices` as fit the remaining time and count. The first run always gets at least one target;
-  // later runs only open when most of their first target's time is still available.
+  // later runs only open when their first target still fits (loose objectives keep a quarter of slack).
   // `shared` is false for loose objectives that each need their own run or a menu visit.
   const add = (title, category, choices, why, { cap = Infinity, shared = true } = {}) => {
     const fresh = choices.filter((a) => !picked.has(a.id));
     if (!fresh.length || count <= 0) return null;
-    if (runs.length && minutes < fresh[0].effort * 0.75) return null;
     const cost = (list) => (shared ? runMinutes(list, prefs) : list.reduce((n, a) => n + a.effort, 0));
+    const first = cost([fresh[0]]);
+    if (runs.length && minutes < (shared ? first : fresh[0].effort * 0.75)) return null;
+    // A lone first run may exceed the session; further targets then join only while they add no time.
+    const room = runs.length ? minutes : Math.max(minutes, first);
     const targets = [];
     for (const a of fresh) {
       if (targets.length >= cap || targets.length >= count) break;
       const next = cost([...targets, a]);
-      if (targets.length && next > minutes) break;
+      if (targets.length && next > room) break;
       targets.push(a);
     }
     if (!targets.length) return null;
@@ -488,6 +569,16 @@ export function buildPlan(items, state, prefs, rotation = 0, lockedRuns = []) {
     const run = { title, category, achievementIds: targets.map((a) => a.id), minutes: spent, why, briefing: describeRun(targets, prefs) };
     runs.push(run);
     return run;
+  };
+
+  // The longest start of a group that its run estimate (per-heist overrides included) lets fit what is left.
+  const fitting = (group) => {
+    const targets = [];
+    for (const a of group) {
+      if (targets.length >= count || runMinutes([...targets, a], prefs) > minutes) break;
+      targets.push(a);
+    }
+    return targets;
   };
 
   // Selection order gives the heist run first claim on the time budget; display order (below) still opens with the warm-up.
@@ -510,15 +601,33 @@ export function buildPlan(items, state, prefs, rotation = 0, lockedRuns = []) {
   const shortlist = Math.min(others.length, Math.max(4, Math.ceil(others.length / 3)));
   const offset = shortlist ? rotation % shortlist : 0;
   const ordered = [...rotate(others.slice(0, shortlist), offset), ...others.slice(shortlist)];
-  const [focus, ...rest] = [...pinned, ...ordered];
-  const pick = focus ? { index: offset + 1, of: shortlist, pinned: pinned.length > 0 } : null;
+  const candidates = [...pinned, ...ordered];
+  const pick = candidates.length ? { index: offset + 1, of: shortlist, pinned: pinned.length > 0 } : null;
+
+  // The best-ranked run that fits the time left leads. When none does and no kept run has used the session,
+  // the run that needs the least extra time is offered instead, and says how much more it needs.
+  const available = minutes;
+  const leadPool = pinned.length ? pinned : candidates;
+  const top = leadPool[0];
+  const topFits = top ? fitting(top.group).length > 0 : false;
+  const startCost = (c) => runMinutes(c.group.slice(0, 1), prefs);
+  const focus = leadPool.find((c) => fitting(c.group).length > 0)
+    || (runs.length ? null : leadPool.reduce((best, c) => (!best || startCost(c) < startCost(best) ? c : best), null));
+  const rest = candidates.filter((c) => c !== focus);
+  const fits = focus ? fitting(focus.group).length > 0 : false;
 
   if (focus) {
     const why = sentence(pinned.length ? ['your pinned heist', ...focus.reasons] : focus.reasons) || 'A remaining target on this heist.';
     const run = add(focus.heist, 'Heist focus', focus.group, why);
-    if (run && run.achievementIds.length < focus.group.length) {
+    if (run) {
       const reasons = focus.reasons.filter((reason) => !reason.startsWith('clears ') && !reason.startsWith('leaves only '));
-      run.why = `${pinned.length ? 'Your pinned heist: ' : ''}${run.achievementIds.length} of ${focus.group.length} compatible targets fit this session.${reasons.length ? ` ${sentence(reasons)}` : ''}`;
+      if (!fits) {
+        const extra = run.minutes - available;
+        run.why = `${pinned.length ? `Your pinned heist: ${focus.heist} takes` : 'Nothing on your list fits this session, so this is the closest run. It takes'} about ${run.minutes} min, ${extra} more than the ${available}-minute session.${reasons.length ? ` ${sentence(reasons)}` : ''}`;
+      } else if (run.achievementIds.length < focus.group.length) {
+        run.why = `${pinned.length ? 'Your pinned heist: ' : ''}${run.achievementIds.length} of ${focus.group.length} compatible targets fit this session.${reasons.length ? ` ${sentence(reasons)}` : ''}`;
+      }
+      if (fits && focus !== top && !topFits) run.why += ` The higher-ranked ${top.heist} run needs at least ${startCost(top)} min, more than the ${available}-minute session, so this one leads.`;
     }
   }
 
@@ -578,9 +687,34 @@ export function buildPlan(items, state, prefs, rotation = 0, lockedRuns = []) {
         mode: candidate.mode,
         targets: candidate.group.length,
         minutes: runMinutes(candidate.group, prefs),
+        // Minutes beyond the session the first target would need if this run were chosen to lead; 0 when it fits.
+        over: Math.max(0, startCost(candidate) - available),
         why: sentence(candidate.reasons),
       }])).values()].slice(0, 3),
   };
+}
+
+/** Minutes each run adds beyond the session budget, in display order. Runs that finish inside the budget are 0. */
+export function runOverages(plan) {
+  let used = 0;
+  return plan.runs.map((run) => {
+    const before = Math.max(0, used - plan.budget);
+    used += run.minutes;
+    return Math.max(0, used - plan.budget) - before;
+  });
+}
+
+/** One sentence naming how far a plan runs past the session and why, or '' when it fits. */
+export function describeOverage(plan) {
+  const over = Math.max(0, plan.minutes - plan.budget);
+  if (!over) return '';
+  const locked = plan.runs.some((r) => r.locked);
+  const cause = locked
+    ? 'Kept runs and targets you added are never trimmed.'
+    : plan.runs.some((r) => r.category === 'Heist focus')
+      ? 'No run fits the session, so the closest one is shown.'
+      : 'The smallest remaining objective is longer than the session.';
+  return `This plan uses ${plan.minutes} minutes, ${over} over the ${plan.budget}-minute session. ${cause} ${locked ? 'Unlock a run, remove a target' : 'Remove a target'} or choose more time.`;
 }
 
 /**
@@ -601,6 +735,8 @@ export function swapCandidates(plan, runIndex, id, items, state, prefs = DEFAULT
     .filter((a) => (looseRun || a.heist === current.heist)
       && [current, ...peers].every((peer) => (a.mode === 'any' || peer.mode === 'any' || a.mode === peer.mode)
         && (a.day === null || peer.day === null || a.day === peer.day)))
+    // The replacement joins the targets that stay, so it must share a difficulty with those on its own heist.
+    .filter((a) => difficultiesCompatible([a, ...peers.filter((peer) => peer.heist === a.heist)]))
     .sort((a, b) => Number(a.crew) - Number(b.crew)
       || Number(b.heist === current.heist) - Number(a.heist === current.heist)
       || Number(b.kind === current.kind) - Number(a.kind === current.kind)
@@ -658,14 +794,16 @@ export function describePick(plan, prefs) {
 
 export function planToText(plan, items, state, prefs) {
   const byId = new Map(items.map((a) => [a.id, a]));
+  const over = runOverages(plan);
   const lines = [
     `The Completion Job: next session${prefs.player ? ` for ${prefs.player}` : ''}`,
     `About ${plan.minutes} minutes planned for a ${plan.budget}-minute session.`,
+    ...(describeOverage(plan) ? [describeOverage(plan)] : []),
     describePick(plan, prefs),
     '',
   ];
   plan.runs.forEach((run, i) => {
-    lines.push(`${i + 1}. ${run.title} (${run.category}${run.minutes ? `, ~${run.minutes} min` : ''})`);
+    lines.push(`${i + 1}. ${run.title} (${run.category}${run.minutes ? `, ~${run.minutes} min` : ''}${over[i] ? `, ${over[i]} min over the session` : ''})`);
     for (const id of run.achievementIds) {
       const a = byId.get(id);
       if (!a) continue;

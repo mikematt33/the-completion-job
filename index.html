@@ -149,6 +149,21 @@
             <h1 id="board-title">Your next payday</h1>
             <p id="board-description">A clear route through the achievements you have left.</p>
           </div>
+          <section class="mobile-overview" id="mobile-overview" aria-label="Next contract and progress">
+            <div class="mobile-next">
+              <span class="mobile-label">Next contract</span>
+              <strong id="mobile-next-title">Your next payday</strong>
+              <small id="mobile-next-meta"></small>
+            </div>
+            <div class="mobile-progress">
+              <div class="mobile-progress-text"><strong id="mobile-percent">0%</strong><small id="mobile-left"></small></div>
+              <div class="loot-bar" id="mobile-progress-bar" role="img">
+                <span class="loot-unlocked" id="mobile-unlocked"></span>
+                <span class="loot-checked" id="mobile-checked"></span>
+              </div>
+            </div>
+            <button id="mobile-start" class="button primary" type="button">Start session</button>
+          </section>
           <div class="heading-actions">
             <button class="button secondary proxy-only" id="refresh-steam" hidden>Refresh from Steam</button>
             <button class="button ghost" id="how-open">How the planner works</button>
@@ -202,7 +217,7 @@
           </div>
           <div id="session-grid" class="session-grid"></div>
           <section id="contract-options" class="contract-options" aria-label="Other contracts"></section>
-          <p class="planning-note">Each run says why it was picked. Runs are split so stealth and loud targets, and different days of a heist, never share one. Time estimates are rough. Read each run's briefing before you start.</p>
+          <p class="planning-note">Each run says why it was picked. Runs are split so stealth and loud targets, different days of a heist, and targets that need different difficulties never share one. Time estimates are rough. Read each run's briefing before you start.</p>
         </section>
 
         <section class="hero" aria-label="Overall achievement progress">
@@ -439,13 +454,14 @@
     <p>Planning and progress stay in your browser. If you choose Fetch from Steam, only your Steam ID is sent to this site’s proxy to request your public achievement list.</p>
     <dl class="how-list">
       <div><dt>Reading each achievement</dt><dd>The description is scanned for the heist name, difficulty, approach, day, time limits, loadout restrictions, and crew wording. DLC names you list are matched against descriptions as reminders only; they never exclude a target.</dd></div>
-      <div><dt>Splitting runs</dt><dd>Targets on the same heist are grouped, then split so a stealth target never shares a run with a loud one, and different days stay separate. Each run says which difficulty covers every target in it.</dd></div>
+      <div><dt>Splitting runs</dt><dd>Targets on the same heist are grouped, then split so a stealth target never shares a run with a loud one, different days stay separate, and targets whose difficulties cannot be played together get their own runs. An exact difficulty is fixed; “or above” sets a minimum. A run only says one difficulty covers every target when that is true.</dd></div>
       <div><dt>Choosing the heist</dt><dd>Every possible run is scored under your strategy: shared targets, time, heist progress, difficulty comfort, unlock rarity, crew wording, and approach preference. A maximum difficulty is a hard limit. The board explains the leading run and offers other contracts to compare.</dd></div>
       <div><dt>Steering it</dt><dd>Pin a focus heist, skip heists, or choose a mode. "Stealth only" and "Loud only" remove the other kind; "Prefer" only tilts the ranking. Keep a run locked while reshuffling, or choose a compatible replacement.</dd></div>
-      <div><dt>Fitting your session</dt><dd>Each target gets a rough time estimate from its type and conditions. Targets that share a run only add a few minutes each. Optional per-heist estimates override the rough timing. Runs are added until your session length or batch size is used up.</dd></div>
+      <div><dt>Fitting your session</dt><dd>Each target gets a rough time estimate from its type and conditions. Targets that share a run only add a few minutes each. Optional per-heist estimates override the rough timing. The best-ranked run that fits your session leads. If none fits, the closest longer run is offered and says how many minutes over it is. Runs you keep and targets you add are never trimmed, so any overage they cause is shown.</dd></div>
       <div><dt>Keeping it varied</dt><dd>With variety on, a session starts with one or two quick objectives, puts the best heist run next, adds at most one hard challenge (not under Easy wins), then fills with other heists. Infamy breaks go at the end.</dd></div>
-      <div><dt>Session history</dt><dd>Start a timer, keep it running across reloads, then finish to record elapsed time and new checkmarks. History stays on this device and never trains time estimates automatically.</dd></div>
-      <div><dt>What it cannot know</dt><dd>Whether two targets on the same heist can be earned in the same run, whether a solo mod covers a crew achievement, or how long a run will take you. Treat the briefing as a checklist.</dd></div>
+      <div><dt>Session history</dt><dd>Start a timer, keep it running across reloads, then finish to record elapsed time and achievements you checked off during the session. Anything checked off before you started is not counted, even after a reload. History stays on this device and never trains time estimates automatically.</dd></div>
+      <div><dt>Solo guide</dt><dd>A few achievements have a curated guide in their details: setup, crew requirement, solo-mod support, and runs they are confirmed to share. Only claims with a linked source are listed; anything else is shown as not verified. Mod support is as documented by the mod’s author and has not been tested against the current game.</dd></div>
+      <div><dt>What it cannot know</dt><dd>Whether two targets on the same heist can be earned in the same run (beyond the few pairings in the solo guide), whether a solo mod covers a crew achievement, or how long a run will take you. Treat the briefing as a checklist.</dd></div>
     </dl>
   </dialog>
   <dialog id="import-dialog" class="modal" aria-labelledby="import-title">

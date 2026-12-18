@@ -1,12 +1,15 @@
 // Offline support for The Completion Job.
 // Bump CACHE whenever shipped files change so clients pick up the new version.
-const CACHE = 'the-completion-job-v4';
+const CACHE = 'the-completion-job-v5';
 const SHELL = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './planner.js',
+  './guides.js',
+  './session.js',
+  './steam.js',
   './favicon.svg',
   './manifest.webmanifest',
   './icons/icon-192.svg',

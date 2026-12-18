@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import {
   normalizeDataset, buildPlan, DEFAULT_PREFS, classify, readConditions, splitIntoRuns, runMinutes,
   requiredDifficulty, describeRun, swapTarget, swapCandidates, heistBreakdown, planToText, cleanPrefs, steamProfileUrl, compareDatasets,
-  rankClusters, plannable, describePick, STRATEGIES, MODE_PREFS,
+  rankClusters, plannable, describePick, STRATEGIES, MODE_PREFS, difficultiesCompatible, runOverages, describeOverage, isDone,
 } from '../planner.js';
 
 const input = JSON.parse(await readFile(new URL('./fixtures/sample.json', import.meta.url), 'utf8'));
@@ -419,4 +419,196 @@ test('defaults carry no personal identity and Steam IDs are cleaned into profile
   assert.equal(steamProfileUrl(''), null);
   assert.equal(steamProfileUrl('someone'), 'https://steamcommunity.com/id/someone/');
   assert.equal(steamProfileUrl('76561198000000000'), 'https://steamcommunity.com/profiles/76561198000000000/');
+});
+
+const lockedRows = (rows) => normalizeDataset({
+  achievements: rows.map(([name, description, extra]) => ({ name, description, status: 'locked', ...extra })),
+}).achievements;
+const bigBank = (tail) => `Complete the Big Bank job on ${tail}.`;
+const groupNames = (runs) => runs.map((run) => run.map((a) => a.name).sort().join(' + ')).sort();
+
+test('same-heist targets split into runs that one difficulty can satisfy', () => {
+  const targets = lockedRows([
+    ['Bank Normal', bigBank('the Normal difficulty')],
+    ['Bank Hard', bigBank('the Hard difficulty')],
+    ['Bank Hard Up', bigBank('the Hard difficulty or above')],
+    ['Bank OVERKILL Up', bigBank('the OVERKILL difficulty or above')],
+    ['Bank Anywhere', bigBank('any difficulty')],
+  ]);
+  const runs = splitIntoRuns(targets);
+  assert.deepEqual(groupNames(runs), ['Bank Anywhere + Bank Hard + Bank Hard Up', 'Bank Normal', 'Bank OVERKILL Up']);
+  assert.ok(runs.every((run) => difficultiesCompatible(run)));
+  assert.equal(runs.flat().length, targets.length);
+
+  const [normal, hard, hardUp, overkillUp] = targets;
+  assert.equal(difficultiesCompatible([normal, hard]), false);
+  assert.equal(difficultiesCompatible([normal, hardUp]), false);
+  assert.equal(difficultiesCompatible([hard, hardUp, overkillUp]), false);
+  assert.equal(difficultiesCompatible([hardUp, overkillUp]), true);
+  assert.equal(difficultiesCompatible([hard, hardUp]), true);
+
+  // "Or above" targets are minimums, so they can share a run with each other and with a higher exact difficulty.
+  const above = lockedRows([['Up One', bigBank('the Hard difficulty or above')], ['Up Two', bigBank('the Mayhem difficulty or above')], ['Fixed', bigBank('the Death Wish difficulty')]]);
+  assert.equal(splitIntoRuns(above).length, 1);
+});
+
+test('a briefing claims one difficulty covers every target only when it does', () => {
+  const [normal, hard, hardUp] = lockedRows([
+    ['Bank Normal', bigBank('the Normal difficulty')],
+    ['Bank Hard', bigBank('the Hard difficulty')],
+    ['Bank Hard Up', bigBank('the Hard difficulty or above')],
+  ]);
+  const conflict = describeRun([normal, hard], DEFAULT_PREFS).join(' ');
+  assert.match(conflict, /No single difficulty covers every target/);
+  assert.doesNotMatch(conflict, /to cover every target here/);
+  const req = requiredDifficulty([normal, hard]);
+  assert.equal(req.covers, false);
+  assert.equal(req.unmet.length, 1);
+  assert.match(describeRun([hard, hardUp], DEFAULT_PREFS).join(' '), /Play on Hard to cover every target here/);
+  assert.equal(requiredDifficulty([hard, hardUp]).covers, true);
+});
+
+test('plans and time estimates use the difficulty-compatible groups', () => {
+  const targets = lockedRows([
+    ['Bank Normal', bigBank('the Normal difficulty')],
+    ['Bank Hard', bigBank('the Hard difficulty')],
+    ['Bank Hard Up', bigBank('the Hard difficulty or above')],
+    ['Bank OVERKILL Up', bigBank('the OVERKILL difficulty or above')],
+  ]);
+  const plan = buildPlan(targets, { completed: {}, later: {} }, { ...DEFAULT_PREFS, minutes: 480, batchSize: 30 });
+  const planned = plan.runs.filter((run) => run.achievementIds.length);
+  assert.equal(planned.flatMap((run) => run.achievementIds).length, targets.length);
+  for (const run of planned) {
+    const group = run.achievementIds.map((id) => targets.find((a) => a.id === id));
+    assert.ok(difficultiesCompatible(group), `${group.map((a) => a.name)} share no difficulty`);
+    assert.equal(run.minutes, runMinutes(group, DEFAULT_PREFS));
+  }
+  assert.equal(planned.length, 3);
+  const lead = focusRun(plan);
+  assert.deepEqual(lead.achievementIds.map((id) => targets.find((a) => a.id === id).name).sort(), ['Bank Hard', 'Bank Hard Up']);
+  assert.match(lead.briefing.join(' '), /Play on Hard to cover every target here/);
+});
+
+test('swap suggestions and commits keep the run on one difficulty', () => {
+  const [current, peer, fits, wrong] = lockedRows([
+    ['Current Hard', bigBank('the Hard difficulty')],
+    ['Peer Hard', bigBank('the Hard difficulty')],
+    ['Fits Hard Up', bigBank('the Hard difficulty or above')],
+    ['Wrong Normal', bigBank('the Normal difficulty')],
+  ]);
+  const all = [current, peer, fits, wrong];
+  const plan = { runs: [{ category: 'Heist focus', achievementIds: [current.id, peer.id] }] };
+  const open = { completed: {}, later: {} };
+  assert.deepEqual(swapCandidates(plan, 0, current.id, all, open, DEFAULT_PREFS).map((a) => a.name), ['Fits Hard Up']);
+
+  const committed = swapTarget(plan, 0, current.id, all, open, DEFAULT_PREFS, wrong.id);
+  assert.equal(committed.replacement, null);
+  assert.deepEqual(committed.plan.runs[0].achievementIds, [peer.id]);
+  assert.equal(swapTarget(plan, 0, current.id, all, open, DEFAULT_PREFS, fits.id).replacement.name, 'Fits Hard Up');
+});
+
+const budgetTargets = () => lockedRows([
+  ['Bank One', bigBank('the OVERKILL difficulty or above')],
+  ['Bank Two', bigBank('the OVERKILL difficulty or above')],
+  ['Bank Three', bigBank('the OVERKILL difficulty or above')],
+  ['Jewelry Run', 'Complete the Jewelry Store job on any difficulty.'],
+]);
+const clusters15 = { ...DEFAULT_PREFS, minutes: 15, strategy: 'clusters' };
+
+test('a 15-minute Biggest Clusters session leads with the Jewelry Store run, not the 90-minute Big Bank', () => {
+  const targets = budgetTargets();
+  const open = { completed: {}, later: {} };
+  const ranked = rankClusters([...new Set(targets.map((a) => a.heist))].map((heist) => ({ heist, group: targets.filter((a) => a.heist === heist) })),
+    { prefs: clusters15, remainingByHeist: new Map([['Big Bank', 3], ['Jewelry Store', 1]]) });
+  assert.equal(ranked[0].heist, 'Big Bank', 'Big Bank must outrank Jewelry Store for this to be a regression');
+
+  for (const heistMinutes of [{ 'Big Bank': 90, 'Jewelry Store': 10 }, { 'Jewelry Store': 10 }]) {
+    const plan = buildPlan(targets, open, { ...clusters15, heistMinutes });
+    const lead = focusRun(plan);
+    assert.equal(lead.title, 'Jewelry Store');
+    assert.equal(lead.minutes, 10);
+    assert.match(lead.why, /higher-ranked Big Bank run needs at least \d+ min/);
+    assert.equal(plan.runs.some((run) => run.title === 'Big Bank'), false);
+    assert.ok(plan.minutes <= plan.budget);
+    assert.equal(describeOverage(plan), '');
+    assert.ok(plan.alternatives.find((a) => a.heist === 'Big Bank').over > 0);
+  }
+});
+
+test('when nothing fits the session, the closest run is offered with the extra time it needs', () => {
+  const targets = budgetTargets();
+  const plan = buildPlan(targets, { completed: {}, later: {} }, { ...clusters15, heistMinutes: { 'Big Bank': 90, 'Jewelry Store': 40 } });
+  const lead = focusRun(plan);
+  assert.equal(lead.title, 'Jewelry Store');
+  assert.equal(lead.minutes, 40);
+  assert.match(lead.why, /Nothing on your list fits this session/);
+  assert.match(lead.why, /25 more than the 15-minute session/);
+  assert.equal(plan.runs.filter((run) => run.achievementIds.length).length, 1);
+  assert.match(describeOverage(plan), /40 minutes, 25 over the 15-minute session/);
+  assert.deepEqual(runOverages(plan).filter(Boolean), [25]);
+  assert.equal(plan.alternatives.find((a) => a.heist === 'Big Bank').over, 75);
+});
+
+test('kept runs are never trimmed, and the overage they cause is reported', () => {
+  const targets = budgetTargets();
+  const bank = targets.filter((a) => a.heist === 'Big Bank');
+  const prefs = { ...clusters15, heistMinutes: { 'Big Bank': 90, 'Jewelry Store': 10 } };
+  const kept = { locked: true, title: 'Big Bank', category: 'Heist focus', why: '', briefing: [], minutes: 90, achievementIds: bank.map((a) => a.id) };
+  const plan = buildPlan(targets, { completed: {}, later: {} }, prefs, 0, [kept]);
+  assert.deepEqual(plan.runs.find((run) => run.locked).achievementIds, bank.map((a) => a.id));
+  assert.equal(plan.runs.find((run) => run.locked).minutes, 90);
+  assert.equal(plan.runs.some((run) => run.title === 'Jewelry Store'), false, 'an exhausted session must not open another run');
+  assert.deepEqual(runOverages(plan).filter(Boolean), [75]);
+  assert.match(describeOverage(plan), /75 over the 15-minute session\. Kept runs and targets you added are never trimmed/);
+  assert.match(planToText(plan, targets, { completed: {}, later: {}, notes: {} }, prefs), /75 min over/);
+});
+
+test('a completed list is saved as an empty snapshot that still loads as 100% complete', () => {
+  const rows = [['A', 'Complete your first heist.'], ['B', 'Complete the Big Bank job on any difficulty.']];
+  const finished = normalizeDataset({ achievements: rows.map(([name, description]) => ({ name, description, status: 'unlocked' })) });
+  const viaSteam = normalizeDataset({ playerstats: { achievements: rows.map(([name, description], i) => ({ apiname: `id_${i}`, achieved: 1, name, description })) } });
+  for (const done of [finished, viaSteam]) {
+    assert.deepEqual(done.achievements, []);
+    const reloaded = normalizeDataset(JSON.parse(JSON.stringify(done)));
+    assert.deepEqual(reloaded.achievements, []);
+    assert.deepEqual(reloaded.counts, { total: 2, unlocked: 2, locked: 0 });
+    assert.deepEqual(normalizeDataset(JSON.parse(JSON.stringify(reloaded))).counts, reloaded.counts);
+  }
+  const counts = { total: 5, unlocked: 5, locked: 0 };
+  assert.deepEqual(normalizeDataset({ achievements: [], counts }).counts, counts);
+  assert.deepEqual(normalizeDataset({ achievements: [], snapshot_counts: counts }).counts, counts);
+});
+
+test('empty or inconsistent snapshots are still rejected', () => {
+  const bad = [
+    {},
+    { achievements: [] },
+    { achievements: [], counts: {} },
+    { achievements: [], counts: { total: 0, unlocked: 0, locked: 0 } },
+    { achievements: [], counts: { total: 5, unlocked: 3, locked: 0 } },
+    { achievements: [], counts: { total: 5, unlocked: 5, locked: 2 } },
+    { achievements: [], counts: { total: 5, unlocked: 2, locked: 3 } },
+    { achievements: [], counts: { total: '5', unlocked: '5', locked: '0' } },
+    { achievements: [], counts: { total: 5.5, unlocked: 5.5, locked: 0 } },
+    { achievements: [], counts: { total: 100001, unlocked: 100001, locked: 0 } },
+    { achievements: 'none', counts: { total: 5, unlocked: 5, locked: 0 } },
+    { ...input, achievements: [] },
+    { ...input, achievements: input.achievements.slice(0, 5) },
+  ];
+  for (const candidate of bad) assert.throws(() => normalizeDataset(candidate), undefined, JSON.stringify(candidate).slice(0, 80));
+});
+
+test('Steam identifiers ride along without changing ids, so earlier saves keep their progress', () => {
+  const row = { name: 'Cooking With Style', description: 'Complete the Rats job on the OVERKILL difficulty or above.', status: 'locked' };
+  const plain = normalizeDataset({ achievements: [row] }).achievements[0];
+  const tagged = normalizeDataset({ achievements: [{ ...row, apiname: 'ovk_1' }] }).achievements[0];
+  const camel = normalizeDataset({ achievements: [{ ...row, apiName: 'ovk_1' }] }).achievements[0];
+  assert.equal(plain.apiName, null);
+  assert.equal(tagged.apiName, 'ovk_1');
+  assert.equal(camel.apiName, 'ovk_1');
+  assert.equal(tagged.id, plain.id);
+  assert.equal(normalizeDataset({ achievements: [{ ...row, apiname: '<b>bad</b>' }] }).achievements[0].apiName, null);
+  const saved = { completed: { [plain.id]: '2026-02-01T00:00:00.000Z' }, later: {}, notes: {} };
+  assert.equal(isDone(saved, tagged.id), true);
+  assert.equal(plannable([tagged], saved, DEFAULT_PREFS).length, 0);
 });

@@ -22,13 +22,13 @@ jobs:
         with:
           node-version: 20
       - run: npm test
-      - run: node --check app.js && node --check planner.js && node --check sw.js
+      - run: node --check app.js && node --check planner.js && node --check guides.js && node --check session.js && node --check steam.js && node --check sw.js
 
       # Only the files the browser needs go to Pages. Tests, scripts, and docs stay out.
       - name: Stage site files
         run: |
           mkdir -p _site/icons
-          cp index.html styles.css app.js planner.js sw.js manifest.webmanifest favicon.svg _site/
+          cp index.html styles.css app.js planner.js guides.js session.js steam.js sw.js manifest.webmanifest favicon.svg _site/
           cp icons/* _site/icons/
 
       # Give the service worker a cache name unique to this commit so visitors pick up the new files.
